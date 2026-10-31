@@ -627,7 +627,7 @@ def test_capped_refresh_reserves_only_attempted_downloads(tmp_path, monkeypatch)
   assert report["counts"]["skipped_due_to_limit"] == 1
 
 
-@pytest.mark.parametrize("metadata", ["-1\t-1", "broken", "NaN\t1"])
+@pytest.mark.parametrize("metadata", ["-2\t5", "broken", "NaN\t1"])
 def test_invalid_remote_metadata_aborts_listing(monkeypatch, metadata):
   monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs:
                       subprocess.CompletedProcess([], 0, f"{CANONICAL_REMOTE_ROOT}/route--0/qlog\t{metadata}\n"))
@@ -718,3 +718,45 @@ def test_main_migrates_legacy_root_cache_into_canonical_realdata(monkeypatch, tm
   report = json.loads(report_file.read_text())
   assert report["counts"]["unchanged"] == 1
   assert report["counts"]["downloaded"] == 0
+
+
+def test_file_vanished_during_listing_is_skipped(monkeypatch):
+  out = f"{CANONICAL_REMOTE_ROOT}/gone--0/qlog\t-1\t-1\n{CANONICAL_REMOTE_ROOT}/kept--0/qlog\t3\t90\n"
+  monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, out))
+  assert [f.route for f in list_remote_files("comma", [CANONICAL_REMOTE_ROOT], ["qlog"], 8)] == ["kept"]
+
+
+def _cached_qlog(tmp_path, segment, mtime):
+  path = tmp_path / "data/media/0/realdata" / segment / "qlog"
+  path.parent.mkdir(parents=True)
+  path.write_bytes(b"log")
+  os.utime(path, (mtime, mtime))
+  return f"{CANONICAL_REMOTE_ROOT}/{segment}/qlog"
+
+
+def test_fresher_duplicate_metadata_wins(tmp_path, monkeypatch):
+  monkeypatch.setattr("openpilot.tools.route_sync.refresh_routes.time.time", lambda: 40 * 86400)
+  remote = _cached_qlog(tmp_path, "route--0", 40 * 86400)
+  legacy = remote.replace(CANONICAL_REMOTE_ROOT, "/data/media/0/realdata_HD")
+  state = {"files": {remote: {"mtime": 40 * 86400}, legacy: {"mtime": 1}}}
+  assert plan_retention(tmp_path, state, [], 30, 100)["excluded_routes"] == []
+
+
+def test_listing_supplies_source_mtime_without_a_download(tmp_path, monkeypatch):
+  monkeypatch.setattr("openpilot.tools.route_sync.refresh_routes.time.time", lambda: 40 * 86400)
+  remote = _cached_qlog(tmp_path, "route--0", 1)
+  listed = [RemoteFile(remote, 3, 40 * 86400 - 60, "route--0", "route")]
+  assert plan_retention(tmp_path, {}, [], 30, 100)["excluded_routes"] == ["route"]
+  plan = plan_retention(tmp_path, {}, [], 30, 100, listed=listed)
+  assert plan["excluded_routes"] == [] and plan["projected_bytes"] == 3
+
+
+def test_eviction_cutoff_blocks_downloads_but_not_cached_routes(tmp_path, monkeypatch):
+  now = 40 * 86400
+  monkeypatch.setattr("openpilot.tools.route_sync.refresh_routes.time.time", lambda: now)
+  _cached_qlog(tmp_path, "cached--0", now - 3 * 86400)
+  evicted = RemoteFile(f"{CANONICAL_REMOTE_ROOT}/evicted--0/qlog", 3, now - 2 * 86400, "evicted--0", "evicted")
+  state = {"files": {}, "retention_cutoff": [now, "zzz"]}
+  plan = plan_retention(tmp_path, state, [evicted], 3650, 4000 * 2**30)
+  assert plan["excluded_routes"] == ["evicted"]
+  assert plan["files"] == []

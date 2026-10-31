@@ -113,6 +113,8 @@ def list_remote_files(host: str, remote_roots: list[str], file_names: list[str],
       mtime = int(float(mtime_raw))
     except ValueError as exc:
       raise RuntimeError(f"Invalid remote log metadata from {host}: {line}") from exc
+    if (size_raw, mtime_raw) == ("-1", "-1"):
+      continue  # the device deleter removed the file between find and stat
     if size < 0 or mtime < 0:
       raise RuntimeError(f"Invalid remote log metadata from {host}: {line}")
 
@@ -369,13 +371,20 @@ def managed_log(remote_path: str) -> bool:
 
 
 def plan_retention(download_root: Path, host_state: dict[str, Any], remote_files: list[RemoteFile],
-                   keep_days: float, max_bytes: int, max_protected_bytes: int = 10 * 2**30) -> dict[str, Any]:
-  """Plan whole-route log eviction from disk plus prospective downloads; never trust state local_path values."""
+                   keep_days: float, max_bytes: int, max_protected_bytes: int = 10 * 2**30,
+                   listed: list[RemoteFile] = ()) -> dict[str, Any]:
+  """Plan whole-route log eviction from disk plus prospective downloads (remote_files); never trust state local_path values.
+
+  listed supplies source mtimes for cached logs without reserving space for them."""
   root = download_root / CANONICAL_REMOTE_ROOT.lstrip("/")
   if any(p.is_symlink() for p in (root, *root.parents)):
     raise ValueError(f"Refusing retention through a symlink: {root}")
   names = set(DEFAULT_FILE_NAMES + RLOG_FILE_NAMES)
-  metadata = {canonicalize_remote_path_for_cache(p): entry for p, entry in host_state.get("files", {}).items()}
+  metadata: dict[str, dict[str, Any]] = {}
+  for p, entry in host_state.get("files", {}).items():
+    key = canonicalize_remote_path_for_cache(p)
+    if entry.get("mtime", -1) >= metadata.get(key, {}).get("mtime", -1):
+      metadata[key] = entry
   files: dict[str, tuple[int, float]] = {}
   local_files: dict[str, list[dict[str, Any]]] = defaultdict(list)
   markers: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -412,6 +421,10 @@ def plan_retention(download_root: Path, host_state: dict[str, Any], remote_files
       files[remote_path] = (stat.st_size, mtime)
       local_files[route].append(entry)
 
+  for item in listed:
+    path = canonicalize_remote_path_for_cache(item.remote_path)
+    if path in files:
+      files[path] = (files[path][0], item.mtime)
   for item in remote_files:
     path = Path(canonicalize_remote_path_for_cache(item.remote_path))
     if not managed_log(str(path)):
@@ -438,7 +451,8 @@ def plan_retention(download_root: Path, host_state: dict[str, Any], remote_files
   age_cutoff = now - keep_days * 86400
   excluded: set[str] = set()
   for route, row in routes.items():
-    if route not in protected and (row["mtime"] < age_cutoff or (row["mtime"], route) <= cutoff):
+    # The eviction cutoff only blocks re-downloads; cached logs follow the age and size limits.
+    if route not in protected and (row["mtime"] < age_cutoff or (route not in local_files and (row["mtime"], route) <= cutoff)):
       excluded.add(route)
   protected_bytes = sum(row["bytes"] for route, row in routes.items() if route in protected)
   total = sum(row["bytes"] for route, row in routes.items() if route not in excluded and route not in protected)
@@ -450,8 +464,6 @@ def plan_retention(download_root: Path, host_state: dict[str, Any], remote_files
     route = row["route"]
     if total <= max_bytes:
       break
-    if route in excluded or route in protected:
-      continue
     excluded.add(route)
     total -= row["bytes"]
     cutoff = max(cutoff, (row["mtime"], route))
@@ -728,7 +740,8 @@ def refresh(args: argparse.Namespace) -> int:
       reserved_protected_bytes += growth
       reserved_sizes[path] += growth
     selected.append(remote_file)
-  retention = plan_retention(download_root, host_state, selected, args.keep_days, int(args.max_cache_gib * 2**30), protected_limit)
+  retention = plan_retention(download_root, host_state, selected, args.keep_days, int(args.max_cache_gib * 2**30), protected_limit,
+                             listed=remote_files)
   report["retention"] = retention
   excluded_routes = set(retention["excluded_routes"] + retention["unsafe_routes"])
   if retention["ordinary_over_budget_bytes"]:
