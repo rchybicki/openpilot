@@ -1,6 +1,6 @@
 # Shared Route Refresh Process
 
-- Updated: 2026-04-11
+- Updated: 2026-09-12
 - Scope: shared route discovery, download, and refresh reporting for improvement workflows
 - Canonical CLI: `python tools/route_sync/refresh_routes.py`
 - Shared tooling reference: `tools/route_sync/README.md`
@@ -15,6 +15,8 @@ This process owns:
 - discovering route log files on device,
 - downloading only new or changed files,
 - maintaining shared local refresh state,
+- retaining ordinary canonical qlog/rlog data for at most 30 days / 30 GiB, oldest routes first,
+- reserving a separate 10 GiB budget for temporarily protected routes,
 - writing a structured JSON refresh report.
 
 This process does not own:
@@ -35,7 +37,7 @@ This process does not own:
 - Operational rule: start with `comma`, but if direct `ssh` or `scp` to `comma` fails, switch to `commawifi` for that session instead of waiting on the alias.
 - Canonical remote root:
   - `/data/media/0/realdata`
-- Additional default remote roots still scanned by the current implementation:
+- Legacy remote roots available with explicit `--remote-root`:
   - `/data/media/0/realdata_HD`
   - `/data/media/0/realdata_konik`
 - Default file names:
@@ -59,6 +61,7 @@ Every consumer may assume the refresh JSON includes:
 - `new_routes`
 - `new_segments`
 - `downloaded_files`
+- `retention` (planned/applied pruning, protected routes, separate ordinary/protected usage and limits, and projected total bytes)
 
 Consumers must not assume:
 
@@ -74,7 +77,9 @@ Consumers must not assume:
 - Use `--spread-routes` when you want breadth across routes instead of draining one route completely.
 - Switching between `comma` and `commawifi` should no longer cause duplicate downloads, because they now share the same local cache/state identity.
 - `refresh_routes.py` already falls back from `comma` to `commawifi`; for manual SSH/SCP inspection, apply the same fallback yourself.
-- Treat `/data/media/0/realdata` as the primary source of truth. The current shared refresher still scans the additional active roots by default and normalizes them into the canonical local cache.
+- The refresher scans `/data/media/0/realdata` by default. Explicit legacy roots normalize into the canonical local cache.
+- Retention applies automatically after successful downloads. `--prune-only --dry-run` previews local cleanup without SSH;
+  `--prune-only` applies it. See `tools/route_sync/README.md` for protection rules and scope.
 
 ## Typical Commands
 

@@ -13,6 +13,7 @@ This folder owns shared route discovery and download for route-driven improvemen
 - skips live segment directories while `*.lock` files are present,
 - compares remote files against shared local refresh state,
 - downloads only new or changed files,
+- limits ordinary qlogs/rlogs to 30 days / 30 GiB and uses a separate 10 GiB protected-data budget,
 - writes a JSON refresh report,
 - falls back from `comma` to `commawifi` when needed.
 - treats `comma` and `commawifi` as the same local cache/state identity so alias swaps do not cause duplicate downloads.
@@ -58,7 +59,51 @@ python tools/route_sync/refresh_routes.py --host comma --dry-run
 - `--remote-root /data/media/0/realdata`
 - `--file-name qlog.zst`
 - `--include-rlog`
+- `--keep-days 30`
+- `--max-cache-gib 30`
+- `--max-protected-gib 10`
+- `--prune-only` (no device connection)
 - `--verbose`
+
+## Retention
+
+Every successful refresh applies the limits to qlog/rlog files and their partial downloads under the canonical local cache, including files missing from state.
+The budgets are independent: 30 GiB for ordinary routes and 10 GiB for protected routes, a combined target of 40 GiB.
+Protected bytes never reduce the ordinary-route allowance. `--max-cache-gib` sets the ordinary budget; `--max-protected-gib` sets protection's budget.
+All encodings and cached segments of a route are counted together. A route's newest source mtime determines its age; local mtime
+is used when source metadata is absent. Downloads preserve source mtimes. Limits apply regardless of which log types this run requests.
+Other files, videos, reports, and analysis/corpus outputs are outside this policy. To keep a regression fixture indefinitely, copy it
+outside the route cache before it expires; old analysis reports can otherwise refer to logs that have been removed.
+
+Preview and apply cleanup without the device:
+
+```bash
+python tools/route_sync/refresh_routes.py --prune-only --dry-run
+python tools/route_sync/refresh_routes.py --prune-only
+```
+
+The JSON `retention` field lists excluded routes, local files/bytes to prune, protected routes/bytes, expired protection, and the projected size.
+Dry-run writes a report and uses a cache lock, but does not move/delete logs or write state. Legacy files are migrated on normal runs;
+the pruning preview covers the current canonical cache. A local `*.lock` or log partial file protects its route only while that route
+has local activity within the last 24 hours. All segments and files are checked, using both mtime and ctime so a new copy with a preserved
+source timestamp renews protection. After 24 idle hours, leftover locks/partials are removed and completed logs follow the normal age/size limits.
+Active partial bytes and all completed logs in their protected route count against the separate 10 GiB budget.
+Downloads that add protected bytes beyond that budget are deferred without consuming `--max-downloads` slots; ordinary downloads and retention continue.
+Same-size or smaller replacements remain allowed when the protected cache is already over budget.
+The report counts these files in `counts.skipped_due_to_protected_limit` and shows each bucket's usage, limit, and excess separately.
+Protection is checked again immediately before deletion. Expired routes return to the ordinary 30 GiB / 30-day policy.
+Pre-existing data, other writers, or an interrupted transfer that protects an already-large route can exceed the protected target.
+That condition is reported with a nonzero exit status; active files remain safe and the ordinary 30 GiB allowance stays intact until protection expires.
+If the newest ordinary route alone exceeds its 30 GiB budget, the run stops without downloads or pruning.
+Local locks/partials still allow finalized remote logs to sync. Symlinks block downloads and are never followed or deleted;
+they do not protect ordinary sibling log files from retention.
+
+Download candidates are filtered before transfer; space is reserved only for this run's attempted downloads after `--max-downloads`.
+A compact eviction cutoff, saved before deletion, prevents size-evicted
+routes from being downloaded again, including on a later qlog-only refresh. Increasing the limit does not undo that cutoff.
+Pruning runs after downloads succeed (or with `--prune-only`); a failed transfer leaves the old cache in place. Temporary usage can
+therefore exceed the limit during a refresh. Concurrent refresh/prune commands fail fast on the shared `.refresh.lock`.
+Other cache writers and analysis readers must finish before cleanup; they do not use this lock.
 
 ## Root Policy
 

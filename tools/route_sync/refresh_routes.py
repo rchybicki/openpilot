@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import math
 import os
 import shlex
 import shutil
@@ -43,6 +45,8 @@ from openpilot.tools.route_sync.common import (
   raw_local_path_for,
   utc_now_iso,
 )
+
+PROTECTION_IDLE_SECONDS = 24 * 3600
 
 
 @dataclass(frozen=True)
@@ -101,14 +105,16 @@ def list_remote_files(host: str, remote_roots: list[str], file_names: list[str],
 
     parts = line.split("\t")
     if len(parts) < 3:
-      continue
+      raise RuntimeError(f"Invalid remote log metadata from {host}: {line}")
 
     remote_path, size_raw, mtime_raw = parts[0], parts[1], parts[2]
     try:
       size = int(size_raw)
       mtime = int(float(mtime_raw))
-    except ValueError:
-      continue
+    except ValueError as exc:
+      raise RuntimeError(f"Invalid remote log metadata from {host}: {line}") from exc
+    if size < 0 or mtime < 0:
+      raise RuntimeError(f"Invalid remote log metadata from {host}: {line}")
 
     segment, route = derive_segment_and_route(remote_path)
     files.append(RemoteFile(remote_path=remote_path, size=size, mtime=mtime, segment=segment, route=route))
@@ -121,13 +127,9 @@ def load_state(state_file: Path) -> dict[str, Any]:
   if not state_file.exists():
     return {"version": 1, "hosts": {}}
 
-  try:
-    data = json.loads(state_file.read_text())
-  except json.JSONDecodeError:
-    return {"version": 1, "hosts": {}}
-
-  if not isinstance(data, dict):
-    return {"version": 1, "hosts": {}}
+  data = json.loads(state_file.read_text())
+  if not isinstance(data, dict) or not isinstance(data.get("hosts", {}), dict):
+    raise ValueError(f"Invalid route-sync state: {state_file}")
 
   data.setdefault("version", 1)
   data.setdefault("hosts", {})
@@ -136,7 +138,9 @@ def load_state(state_file: Path) -> dict[str, Any]:
 
 def save_state(state_file: Path, state: dict[str, Any]) -> None:
   state_file.parent.mkdir(parents=True, exist_ok=True)
-  state_file.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+  temporary = state_file.with_name(f"{state_file.name}.tmp_{os.getpid()}")
+  temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+  temporary.replace(state_file)
 
 
 def merge_host_states(hosts: dict[str, Any], host: str) -> tuple[str, dict[str, Any]]:
@@ -150,6 +154,7 @@ def merge_host_states(hosts: dict[str, Any], host: str) -> tuple[str, dict[str, 
     alias_state = hosts.pop(alias, None)
     if not isinstance(alias_state, dict):
       continue
+    host_state["retention_cutoff"] = max(host_state.get("retention_cutoff", [0, ""]), alias_state.get("retention_cutoff", [0, ""]))
     alias_files = alias_state.get("files", {})
     if not isinstance(alias_files, dict):
       continue
@@ -181,14 +186,14 @@ def merge_host_states(hosts: dict[str, Any], host: str) -> tuple[str, dict[str, 
   return cache_host, host_state
 
 
-def adopt_existing_alias_file(download_root: Path, host: str, remote_path: str) -> Path:
+def adopt_existing_alias_file(download_root: Path, host: str, remote_path: str, dry_run: bool = False) -> Path:
   cache_host = canonical_cache_host(host)
   canonical_path = local_path_for(download_root, cache_host, remote_path)
   if canonical_path.exists():
     return canonical_path
 
   roots_to_check = [download_root]
-  if download_root.expanduser() == DEFAULT_DOWNLOAD_ROOT:
+  if download_root.expanduser().resolve() == DEFAULT_DOWNLOAD_ROOT.resolve():
     roots_to_check.append(LEGACY_DOWNLOAD_ROOT)
 
   for root in roots_to_check:
@@ -202,6 +207,8 @@ def adopt_existing_alias_file(download_root: Path, host: str, remote_path: str) 
           if alias_path == canonical_path or not alias_path.exists():
             continue
 
+          if dry_run:
+            return alias_path
           canonical_path.parent.mkdir(parents=True, exist_ok=True)
           try:
             alias_path.replace(canonical_path)
@@ -246,7 +253,7 @@ def _migrate_tree_contents(src_root: Path, dst_root: Path) -> None:
 
 
 def _migrate_legacy_route_sync_layout(download_root: Path, state_file: Path, report_dir: Path) -> None:
-  if download_root != DEFAULT_DOWNLOAD_ROOT:
+  if download_root.resolve() != DEFAULT_DOWNLOAD_ROOT.resolve():
     return
 
   DEFAULT_DOWNLOAD_ROOT.mkdir(parents=True, exist_ok=True)
@@ -354,6 +361,147 @@ def interleave_by_route(candidates: list[RemoteFile], newest_first: bool) -> lis
   return output
 
 
+def managed_log(remote_path: str) -> bool:
+  path = Path(canonicalize_remote_path_for_cache(remote_path))
+  route, separator, number = path.parent.name.rpartition("--")
+  return (str(path.parent.parent) == CANONICAL_REMOTE_ROOT and path.name in DEFAULT_FILE_NAMES + RLOG_FILE_NAMES
+          and bool(route and separator and number.isdigit()))
+
+
+def plan_retention(download_root: Path, host_state: dict[str, Any], remote_files: list[RemoteFile],
+                   keep_days: float, max_bytes: int, max_protected_bytes: int = 10 * 2**30) -> dict[str, Any]:
+  """Plan whole-route log eviction from disk plus prospective downloads; never trust state local_path values."""
+  root = download_root / CANONICAL_REMOTE_ROOT.lstrip("/")
+  if any(p.is_symlink() for p in (root, *root.parents)):
+    raise ValueError(f"Refusing retention through a symlink: {root}")
+  names = set(DEFAULT_FILE_NAMES + RLOG_FILE_NAMES)
+  metadata = {canonicalize_remote_path_for_cache(p): entry for p, entry in host_state.get("files", {}).items()}
+  files: dict[str, tuple[int, float]] = {}
+  local_files: dict[str, list[dict[str, Any]]] = defaultdict(list)
+  markers: dict[str, list[dict[str, Any]]] = defaultdict(list)
+  activity: dict[str, float] = defaultdict(float)
+  unsafe: set[str] = set()
+  for segment in root.iterdir() if root.exists() else []:
+    route, separator, number = segment.name.rpartition("--")
+    if not separator or not number.isdigit():
+      continue
+    if segment.is_symlink():
+      unsafe.add(route)
+      continue
+    if not segment.is_dir():
+      continue
+    children = list(segment.iterdir())
+    segment_stat = segment.stat()
+    activity[route] = max(activity[route], segment_stat.st_mtime, segment_stat.st_ctime)
+    if any(p.is_symlink() for p in children):
+      unsafe.add(route)
+    for path in children:
+      if path.is_symlink() or not path.is_file():
+        continue
+      stat = path.stat()
+      # ctime records local writes/copies even when a downloader preserves an old source mtime.
+      activity[route] = max(activity[route], stat.st_mtime, stat.st_ctime)
+      entry = {"path": str(path), "bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns, "ctime_ns": stat.st_ctime_ns}
+      partial = any(path.name.startswith(f"{name}.partial") for name in names)
+      if partial or path.name.endswith(".lock"):
+        markers[route].append(entry)
+      if path.name not in names:
+        continue
+      remote_path = f"{CANONICAL_REMOTE_ROOT}/{segment.name}/{path.name}"
+      mtime = metadata.get(remote_path, {}).get("mtime", stat.st_mtime)
+      files[remote_path] = (stat.st_size, mtime)
+      local_files[route].append(entry)
+
+  for item in remote_files:
+    path = Path(canonicalize_remote_path_for_cache(item.remote_path))
+    if not managed_log(str(path)):
+      continue
+    # Reserve enough space for either the existing file or its replacement.
+    files[str(path)] = (max(item.size, files.get(str(path), (0, 0))[0]), item.mtime)
+
+  routes: dict[str, dict[str, Any]] = {}
+  for path, (size, mtime) in files.items():
+    _, route = derive_segment_and_route(path)
+    row = routes.setdefault(route, {"route": route, "bytes": 0, "mtime": mtime})
+    row["bytes"] += size
+    row["mtime"] = max(row["mtime"], mtime)
+
+  now = time.time()  # noqa: TID251 - filesystem activity and source times are Unix timestamps
+  protected = {route for route in markers if activity[route] >= now - PROTECTION_IDLE_SECONDS}
+  expired = set(markers) - protected
+  for route in protected:
+    entries = markers[route]
+    # Partial files use space but must not make an old completed route look newer.
+    row = routes.setdefault(route, {"route": route, "bytes": 0, "mtime": max(e["mtime_ns"] for e in entries) / 1e9})
+    row["bytes"] += sum(entry["bytes"] for entry in entries)
+  cutoff = tuple(host_state.get("retention_cutoff", [0, ""]))
+  age_cutoff = now - keep_days * 86400
+  excluded: set[str] = set()
+  for route, row in routes.items():
+    if route not in protected and (row["mtime"] < age_cutoff or (row["mtime"], route) <= cutoff):
+      excluded.add(route)
+  protected_bytes = sum(row["bytes"] for route, row in routes.items() if route in protected)
+  total = sum(row["bytes"] for route, row in routes.items() if route not in excluded and route not in protected)
+  ordered = sorted((row for route, row in routes.items() if route not in excluded and route not in protected),
+                   key=lambda row: (row["mtime"], row["route"]))
+  required_bytes = ordered[-1]["bytes"] if ordered else 0
+  # Protected data has its own budget; keep the newest ordinary route when it alone cannot fit.
+  for row in ordered if required_bytes <= max_bytes else []:
+    route = row["route"]
+    if total <= max_bytes:
+      break
+    if route in excluded or route in protected:
+      continue
+    excluded.add(route)
+    total -= row["bytes"]
+    cutoff = max(cutoff, (row["mtime"], route))
+
+  prune_files = ([entry for route in sorted(excluded) for entry in local_files[route]] +
+                 [entry for route in sorted(expired) for entry in markers[route]])
+  return {
+    "keep_days": keep_days, "max_bytes": max_bytes, "max_protected_bytes": max_protected_bytes, "cutoff": list(cutoff),
+    "excluded_routes": sorted(excluded), "protected_routes": sorted(protected), "unsafe_routes": sorted(unsafe),
+    "protection_idle_hours": PROTECTION_IDLE_SECONDS / 3600, "expired_protection_routes": sorted(expired),
+    "protected_bytes": protected_bytes, "ordinary_bytes": total,
+    "files": prune_files, "prune_bytes": sum(entry["bytes"] for entry in prune_files),
+    "local_bytes_before": (sum(entry["bytes"] for entries in local_files.values() for entry in entries) +
+                           sum(entry["bytes"] for entries in markers.values() for entry in entries)),
+    "projected_bytes": total + protected_bytes,
+    "ordinary_over_budget_bytes": max(0, total - max_bytes),
+    "protected_over_budget_bytes": max(0, protected_bytes - max_protected_bytes),
+    "over_budget_bytes": max(0, total - max_bytes) + max(0, protected_bytes - max_protected_bytes),
+    "pruned_files": 0, "pruned_bytes": 0,
+  }
+
+
+def apply_retention(plan: dict[str, Any], download_root: Path, host_state: dict[str, Any]) -> None:
+  # Refresh holds the cache lock. Also refuse changed files and uncoordinated active writers.
+  current = plan_retention(download_root, host_state, [], plan["keep_days"], plan["max_bytes"], plan["max_protected_bytes"])
+  deleting_routes = {derive_segment_and_route(entry["path"])[1] for entry in plan["files"]}
+  if deleting_routes.intersection(current["protected_routes"]):
+    raise RuntimeError("Route became active during retention")
+  for entry in plan["files"]:
+    path = Path(entry["path"])
+    if any(p.is_symlink() for p in (path, *path.parents)):
+      raise ValueError(f"Refusing to prune a symlink: {path}")
+    stat = path.stat()
+    if (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != (entry["bytes"], entry["mtime_ns"], entry["ctime_ns"]):
+      raise RuntimeError(f"Log changed during retention: {path}")
+  for entry in plan["files"]:
+    path = Path(entry["path"])
+    path.unlink()
+    plan["pruned_files"] += 1
+    plan["pruned_bytes"] += entry["bytes"]
+    if not any(path.parent.iterdir()):
+      path.parent.rmdir()
+  host_state["retention_cutoff"] = plan["cutoff"]
+  file_state = host_state.setdefault("files", {})
+  for remote_path in list(file_state):
+    path = local_path_for(download_root, DEFAULT_HOST, remote_path)
+    if managed_log(remote_path) and not path.exists():
+      del file_state[remote_path]
+
+
 def parse_args() -> argparse.Namespace:
   parser = argparse.ArgumentParser(description="Refresh newly discovered route log files from comma/commawifi over SSH")
   parser.add_argument(
@@ -384,9 +532,16 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument("--max-downloads", type=int, default=0, help="Maximum number of files to download this run (0 = no limit)")
   parser.add_argument("--newest-first", action="store_true", help="Download candidates by newest mtime first (useful with --max-downloads)")
   parser.add_argument("--spread-routes", action="store_true", help="Interleave download candidates across routes (best used with --max-downloads)")
-  parser.add_argument("--dry-run", action="store_true", help="Discover/compare only, do not download")
+  parser.add_argument("--keep-days", type=float, default=30, help="Keep routes whose newest log is within this many days (default: 30)")
+  parser.add_argument("--max-cache-gib", type=float, default=30, help="Ordinary route log budget in GiB, oldest routes first (default: 30)")
+  parser.add_argument("--max-protected-gib", type=float, default=10, help="Separate protected route budget in GiB (default: 10)")
+  parser.add_argument("--prune-only", action="store_true", help="Apply local retention without contacting the device")
+  parser.add_argument("--dry-run", action="store_true", help="Write a plan report without downloading, pruning, migrating, or changing state")
   parser.add_argument("--verbose", action="store_true", help="Print per-file actions")
-  return parser.parse_args()
+  args = parser.parse_args()
+  if any(not math.isfinite(value) or value <= 0 for value in (args.keep_days, args.max_cache_gib, args.max_protected_gib)):
+    parser.error("--keep-days, --max-cache-gib and --max-protected-gib must be finite and greater than zero")
+  return args
 
 
 def fallback_host_for(host: str) -> str | None:
@@ -399,8 +554,27 @@ def fallback_host_for(host: str) -> str | None:
 
 def main() -> int:
   args = parse_args()
+  download_root = Path(args.download_root).expanduser().resolve()
+  args.download_root = str(download_root)
+  download_root.mkdir(parents=True, exist_ok=True)
+  with (download_root / ".refresh.lock").open("a") as lock:
+    try:
+      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+      print("[route-refresh] another refresh/prune is running", file=sys.stderr)
+      return 2
+    try:
+      # Check before migration can change either the cache or the state.
+      load_state(Path(args.state_file).expanduser())
+      return refresh(args)
+    except (OSError, ValueError) as exc:
+      print(f"[route-refresh] {exc}", file=sys.stderr)
+      return 2
+
+
+def refresh(args: argparse.Namespace) -> int:
   remote_roots = args.remote_roots or DEFAULT_REMOTE_ROOTS
-  file_names = args.file_names or DEFAULT_FILE_NAMES
+  file_names = list(args.file_names or DEFAULT_FILE_NAMES)
   if args.include_rlog:
     for name in RLOG_FILE_NAMES:
       if name not in file_names:
@@ -409,7 +583,8 @@ def main() -> int:
   download_root = Path(args.download_root).expanduser()
   state_file = Path(args.state_file).expanduser()
   report_dir = Path(args.report_dir).expanduser()
-  _migrate_legacy_route_sync_layout(download_root, state_file, report_dir)
+  if not args.dry_run:
+    _migrate_legacy_route_sync_layout(download_root, state_file, report_dir)
   report_path = build_report_path(args.report_file, report_dir, args.host)
 
   report: dict[str, Any] = {
@@ -433,6 +608,7 @@ def main() -> int:
       "downloaded": 0,
       "download_failures": 0,
       "skipped_due_to_limit": 0,
+      "skipped_due_to_protected_limit": 0,
       "unchanged": 0,
     },
     "new_routes": [],
@@ -443,7 +619,7 @@ def main() -> int:
 
   ssh_host = args.host
   try:
-    remote_files = list_remote_files(ssh_host, remote_roots, file_names, args.connect_timeout)
+    remote_files = [] if args.prune_only else list_remote_files(ssh_host, remote_roots, file_names, args.connect_timeout)
   except Exception as exc:  # explicit top-level error capture for reporting
     fallback_host = fallback_host_for(args.host)
     if fallback_host is not None:
@@ -475,14 +651,25 @@ def main() -> int:
   report["cache_host"] = cache_host
 
   report["counts"]["remote_files"] = len(remote_files)
+  protected_limit = int(args.max_protected_gib * 2**30)
+  try:
+    # First filter age and past evictions; apply the size limit after --max-downloads selection.
+    retention = plan_retention(download_root, host_state, remote_files, args.keep_days, sys.maxsize, protected_limit)
+  except (OSError, ValueError) as exc:
+    print(f"[route-refresh] retention failed: {exc}", file=sys.stderr)
+    return 2
+  report["retention"] = retention
+  excluded_routes = set(retention["excluded_routes"] + retention["unsafe_routes"])
+  eligible_files = [item for item in remote_files if not managed_log(item.remote_path) or item.route not in excluded_routes]
+  report["counts"]["skipped_due_to_retention"] = len(remote_files) - len(eligible_files)
 
   to_download: list[RemoteFile] = []
   new_routes: set[str] = set()
   new_segments: set[str] = set()
 
-  for remote_file in remote_files:
+  for remote_file in eligible_files:
     prior = file_state.get(remote_file.remote_path)
-    local_path = adopt_existing_alias_file(download_root, args.host, remote_file.remote_path)
+    local_path = adopt_existing_alias_file(download_root, args.host, remote_file.remote_path, args.dry_run)
     local_exists = local_path.exists()
 
     if prior is None:
@@ -521,10 +708,37 @@ def main() -> int:
 
   downloaded_entries: list[dict[str, Any]] = []
   max_downloads = args.max_downloads if args.max_downloads > 0 else None
-
-  for index, remote_file in enumerate(to_download):
-    if max_downloads is not None and index >= max_downloads:
+  local_retention = plan_retention(download_root, host_state, [], args.keep_days, sys.maxsize, protected_limit)
+  protected_routes = set(local_retention["protected_routes"])
+  reserved_protected_bytes = local_retention["protected_bytes"]
+  reserved_sizes: dict[Path, int] = {}
+  selected: list[RemoteFile] = []
+  for remote_file in to_download:
+    if max_downloads is not None and len(selected) >= max_downloads:
       report["counts"]["skipped_due_to_limit"] += 1
+      continue
+    if managed_log(remote_file.remote_path) and remote_file.route in protected_routes:
+      path = local_path_for(download_root, cache_host, remote_file.remote_path)
+      if path not in reserved_sizes:
+        reserved_sizes[path] = path.stat().st_size if path.exists() else 0
+      growth = max(0, remote_file.size - reserved_sizes[path])
+      if growth > 0 and reserved_protected_bytes + growth > protected_limit:
+        report["counts"]["skipped_due_to_protected_limit"] += 1
+        continue
+      reserved_protected_bytes += growth
+      reserved_sizes[path] += growth
+    selected.append(remote_file)
+  retention = plan_retention(download_root, host_state, selected, args.keep_days, int(args.max_cache_gib * 2**30), protected_limit)
+  report["retention"] = retention
+  excluded_routes = set(retention["excluded_routes"] + retention["unsafe_routes"])
+  if retention["ordinary_over_budget_bytes"]:
+    report["errors"].append("Ordinary retention limit cannot fit the newest route; no downloads or pruning applied")
+
+  for remote_file in selected:
+    if managed_log(remote_file.remote_path) and remote_file.route in excluded_routes:
+      report["counts"]["skipped_due_to_retention"] += 1
+      continue
+    if retention["ordinary_over_budget_bytes"]:
       continue
 
     local_path = local_path_for(download_root, cache_host, remote_file.remote_path)
@@ -552,6 +766,7 @@ def main() -> int:
         report["errors"].append(f"{remote_file.remote_path}: {exc}")
         continue
 
+    os.utime(local_path, (remote_file.mtime, remote_file.mtime))
     entry = {
       "remote_path": remote_file.remote_path,
       "local_path": str(local_path),
@@ -578,6 +793,14 @@ def main() -> int:
   report["downloaded_files"] = downloaded_entries
 
   if not args.dry_run:
+    if not report["errors"]:
+      try:
+        # Persist the decision before unlinking so an interrupted prune cannot trigger re-downloads.
+        host_state["retention_cutoff"] = retention["cutoff"]
+        save_state(state_file, state)
+        apply_retention(retention, download_root, host_state)
+      except (OSError, ValueError, RuntimeError) as exc:
+        report["errors"].append(f"retention: {exc}")
     save_state(state_file, state)
   report_path.parent.mkdir(parents=True, exist_ok=True)
   report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
@@ -588,15 +811,27 @@ def main() -> int:
   print(host_line)
   print(f"[route-refresh] remote files: {report['counts']['remote_files']}")
   print(
-    f"[route-refresh] new={report['counts']['new_files']} changed={report['counts']['changed_files']} "
+    f"[route-refresh] new={report['counts']['new_files']} changed={report['counts']['changed_files']} " +
     f"unchanged={report['counts']['unchanged']}"
   )
   print(
-    f"[route-refresh] downloaded={report['counts']['downloaded']} failures={report['counts']['download_failures']} "
+    f"[route-refresh] downloaded={report['counts']['downloaded']} failures={report['counts']['download_failures']} " +
     f"skipped={report['counts']['skipped_due_to_limit']}"
   )
   print(f"[route-refresh] report: {report_path}")
-  return 0 if report["counts"]["download_failures"] == 0 else 1
+  action = "would prune" if args.dry_run else "pruned"
+  size = retention["prune_bytes"] if args.dry_run else retention["pruned_bytes"]
+  print(f"[route-refresh] {action}: {size / 2**30:.2f} GiB; projected logs: {retention['projected_bytes'] / 2**30:.2f} GiB")
+  print(f"[route-refresh] protected={len(retention['protected_routes'])} ({retention['protected_bytes'] / 2**30:.2f} GiB); " +
+        f"expired protection={len(retention['expired_protection_routes'])}")
+  print(f"[route-refresh] ordinary={retention['ordinary_bytes'] / 2**30:.2f}/{args.max_cache_gib:g} GiB; " +
+        f"protected={retention['protected_bytes'] / 2**30:.2f}/{args.max_protected_gib:g} GiB; " +
+        f"protected downloads deferred={report['counts']['skipped_due_to_protected_limit']}")
+  if retention["ordinary_over_budget_bytes"]:
+    print("[route-refresh] newest ordinary route exceeds its limit; no downloads or pruning applied", file=sys.stderr)
+  if retention["protected_over_budget_bytes"]:
+    print("[route-refresh] existing protected data exceeds its separate limit; preserved until idle, ordinary budget unchanged", file=sys.stderr)
+  return 1 if report["errors"] or retention["over_budget_bytes"] else 0
 
 
 if __name__ == "__main__":
