@@ -421,16 +421,21 @@ def plan_retention(download_root: Path, host_state: dict[str, Any], remote_files
       files[remote_path] = (stat.st_size, mtime)
       local_files[route].append(entry)
 
+  # A file listed under several roots keeps its newest source mtime.
+  listed_mtime: dict[str, float] = {}
   for item in listed:
     path = canonicalize_remote_path_for_cache(item.remote_path)
+    listed_mtime[path] = max(listed_mtime.get(path, -1), item.mtime)
+  for path, mtime in listed_mtime.items():
     if path in files:
-      files[path] = (files[path][0], item.mtime)
+      files[path] = (files[path][0], mtime)
   for item in remote_files:
     path = Path(canonicalize_remote_path_for_cache(item.remote_path))
     if not managed_log(str(path)):
       continue
     # Reserve enough space for either the existing file or its replacement.
-    files[str(path)] = (max(item.size, files.get(str(path), (0, 0))[0]), item.mtime)
+    size, mtime = files.get(str(path), (0, -1))
+    files[str(path)] = (max(item.size, size), max(item.mtime, mtime))
 
   routes: dict[str, dict[str, Any]] = {}
   for path, (size, mtime) in files.items():
@@ -808,7 +813,7 @@ def refresh(args: argparse.Namespace) -> int:
   if not args.dry_run:
     if not report["errors"]:
       try:
-        # Persist the decision before unlinking so an interrupted prune cannot trigger re-downloads.
+        # Persist the decision before unlinking so an interrupted prune does not re-download routes it evicted completely.
         host_state["retention_cutoff"] = retention["cutoff"]
         save_state(state_file, state)
         apply_retention(retention, download_root, host_state)

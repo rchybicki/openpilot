@@ -760,3 +760,14 @@ def test_eviction_cutoff_blocks_downloads_but_not_cached_routes(tmp_path, monkey
   plan = plan_retention(tmp_path, state, [evicted], 3650, 4000 * 2**30)
   assert plan["excluded_routes"] == ["evicted"]
   assert plan["files"] == []
+
+
+def test_stale_legacy_listing_does_not_age_a_cached_log(tmp_path, monkeypatch):
+  now = 40 * 86400
+  monkeypatch.setattr("openpilot.tools.route_sync.refresh_routes.time.time", lambda: now)
+  remote = _cached_qlog(tmp_path, "route--0", now - 60)
+  legacy = remote.replace(CANONICAL_REMOTE_ROOT, "/data/media/0/realdata_HD")
+  canon, hd = RemoteFile(remote, 3, now - 60, "route--0", "route"), RemoteFile(legacy, 3, 1, "route--0", "route")
+  state = {"files": {remote: {"mtime": now - 60}}}
+  assert plan_retention(tmp_path, state, [], 30, 100, listed=[canon, hd])["excluded_routes"] == []
+  assert plan_retention(tmp_path, state, [canon, hd], 30, 100)["excluded_routes"] == []
