@@ -428,7 +428,7 @@ def plan_retention(download_root: Path, host_state: dict[str, Any], remote_files
     listed_mtime[path] = max(listed_mtime.get(path, -1), item.mtime)
   for path, mtime in listed_mtime.items():
     if path in files:
-      files[path] = (files[path][0], mtime)
+      files[path] = (files[path][0], max(mtime, metadata.get(path, {}).get("mtime", -1)))
   for item in remote_files:
     path = Path(canonicalize_remote_path_for_cache(item.remote_path))
     if not managed_log(str(path)):
@@ -671,7 +671,7 @@ def refresh(args: argparse.Namespace) -> int:
   protected_limit = int(args.max_protected_gib * 2**30)
   try:
     # First filter age and past evictions; apply the size limit after --max-downloads selection.
-    retention = plan_retention(download_root, host_state, remote_files, args.keep_days, sys.maxsize, protected_limit)
+    retention = plan_retention(download_root, host_state, remote_files, args.keep_days, sys.maxsize, protected_limit, listed=remote_files)
   except (OSError, ValueError) as exc:
     print(f"[route-refresh] retention failed: {exc}", file=sys.stderr)
     return 2

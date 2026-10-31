@@ -771,3 +771,26 @@ def test_stale_legacy_listing_does_not_age_a_cached_log(tmp_path, monkeypatch):
   state = {"files": {remote: {"mtime": now - 60}}}
   assert plan_retention(tmp_path, state, [], 30, 100, listed=[canon, hd])["excluded_routes"] == []
   assert plan_retention(tmp_path, state, [canon, hd], 30, 100)["excluded_routes"] == []
+
+
+def test_aged_cached_log_does_not_take_a_download_slot(tmp_path, monkeypatch):
+  now = 40 * 86400
+  monkeypatch.setattr("openpilot.tools.route_sync.refresh_routes.time.time", lambda: now)
+  old = _cached_qlog(tmp_path, "old--0", now - 10)
+  remotes = [RemoteFile(old, 3, 1, "old--0", "old"), RemoteFile(f"{CANONICAL_REMOTE_ROOT}/zz--0/qlog", 3, now - 60, "zz--0", "zz")]
+  monkeypatch.setattr("openpilot.tools.route_sync.refresh_routes.list_remote_files", lambda *_args: remotes)
+  report_file = tmp_path / "report.json"
+  monkeypatch.setattr(sys, "argv", ["refresh_routes.py", "--dry-run", "--download-root", str(tmp_path), "--state-file", str(tmp_path / "state.json"),
+                                   "--report-file", str(report_file), "--keep-days", "30", "--max-downloads", "1"])
+  assert main() == 0
+  counts = json.loads(report_file.read_text())["counts"]
+  assert counts["download_candidates"] == 1 and counts["skipped_due_to_limit"] == 0
+
+
+def test_stale_legacy_listing_does_not_override_state_mtime(tmp_path, monkeypatch):
+  now = 40 * 86400
+  monkeypatch.setattr("openpilot.tools.route_sync.refresh_routes.time.time", lambda: now)
+  remote = _cached_qlog(tmp_path, "route--0", 1)
+  hd = RemoteFile(remote.replace(CANONICAL_REMOTE_ROOT, "/data/media/0/realdata_HD"), 3, 1, "route--0", "route")
+  state = {"files": {remote: {"mtime": now - 60}}}
+  assert plan_retention(tmp_path, state, [], 30, 100, listed=[hd])["excluded_routes"] == []
