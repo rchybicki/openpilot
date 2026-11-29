@@ -85,6 +85,8 @@ H.CASES.update({
   '222d_s3': _spec('0000222d--aefebbe583', 232.98, 'good', '2026-10-02 good guarded stop'),
   '2086_s8': _spec('00002086--df4f36fce8', 524.19, 'creep53', 'cycle-53 creeping lead, double stop'),
   '2086_s17': _spec('00002086--df4f36fce8', 1045.92, 'creep53', 'cycle-53 creeping lead bookmark', entry=1044.6),
+  '2a0e_s28': _spec('00002a0e--51bf86deb4', 1731.70, 'core', 'bookmark 2026-11-29 1736.45: radard matched far returns of a stopped car, '
+                    'barrier slam (first fp1031-recorded case)', entry=1730.69),
 })
 CORE = ('s20', 's5', 's22', '222e_s4')
 

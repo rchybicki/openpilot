@@ -79,6 +79,7 @@ def slow_case(name):
 
 SYN_BASE = ('syn_stop8', 'syn_stop12', 'syn_crawl_stop', 'syn_crawl', 'syn_reverse', 'syn_launch')
 NAMED = ('s20', 's5', 's22', '222e_s4', '2226_s3', '2226_s4', '222d_s3', '2086_s8', '2086_s17')
+BM = ('2235_s55', '2235_s71', 's20', '2a0e_s28')
 DOWN = (('00002082--e7e32684a7', 416.15), ('000020b8--a458067950', 288.46), ('000020fa--32a67f8d0c', 318.66))
 DOWN_IDS = []
 for _route, _tws in DOWN:
@@ -445,7 +446,7 @@ def group_ids(g):
   if g in SYN_FAMILIES:
     return list(SYN_FAMILIES[g])
   if g == 'bm':
-    return ['2235_s55', '2235_s71', 's20']
+    return list(BM)
   if g == 'new':
     return list(R.NEW)
   if g == 'hist':
@@ -467,7 +468,7 @@ def group_of(cid):
     return 'holds'
   if '@hold' in cid:
     return 'hold@'
-  if cid in ('2235_s55', '2235_s71', 's20'):
+  if cid in BM:
     return 'bm'
   if cid in R.NEW:
     return 'new'
