@@ -12,6 +12,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL, Priority, config_realtime_process
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.simple_kalman import KF1D
+from openpilot.selfdrive.controls.lib import stopping_flags
 from openpilot.selfdrive.controls.lib.desire_helper import LaneChangeDirection, LaneChangeState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.stop_target_helpers import get_published_lead_distance
 
@@ -29,6 +30,12 @@ V_EGO_STATIONARY = 4.   # no stationary object flag below this speed
 
 RADAR_TO_CENTER = 2.7   # (deprecated) RADAR is ~ 2.7m ahead from center of car
 RADAR_TO_CAMERA = 1.52  # RADAR is ~ 1.5m ahead from center of mesh frame
+
+RADAR_GLITCH_DREL = 0.75
+NEAREST_RETURN_MIN_M = 0.3
+NEAREST_RETURN_MAX_M = 4.0
+NEAREST_RETURN_Y_M = 0.5
+NEAREST_RETURN_V_MPS = 0.5
 
 SURROGATE_DREL_OFFSET = 40.0
 SURROGATE_VLEAD_DELTA = 5.0
@@ -193,6 +200,11 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, model_
   # if no 'sane' match is found return -1
   # stationary radar points can be false positives
   if track_is_sane(track):
+    if stopping_flags.RADARD_NEAREST_RETURN:
+      nearer = [c for c in tracks.values() if RADAR_GLITCH_DREL < c.dRel < track.dRel - NEAREST_RETURN_MIN_M
+                and track.dRel - c.dRel <= NEAREST_RETURN_MAX_M and abs(c.yRel - track.yRel) < NEAREST_RETURN_Y_M
+                and abs(c.vRel - track.vRel) < NEAREST_RETURN_V_MPS]
+      track = min(nearer, key=lambda c: c.dRel, default=track)
     return track
   else:
     return None
