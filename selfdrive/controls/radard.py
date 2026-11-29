@@ -31,7 +31,6 @@ V_EGO_STATIONARY = 4.   # no stationary object flag below this speed
 RADAR_TO_CENTER = 2.7   # (deprecated) RADAR is ~ 2.7m ahead from center of car
 RADAR_TO_CAMERA = 1.52  # RADAR is ~ 1.5m ahead from center of mesh frame
 
-RADAR_GLITCH_DREL = 0.75
 NEAREST_RETURN_MIN_M = 0.3
 NEAREST_RETURN_MAX_M = 4.0
 NEAREST_RETURN_Y_M = 0.5
@@ -147,7 +146,10 @@ class Track:
   def potential_low_speed_lead(self, v_ego: float):
     # stop for stuff in front of you and low speed, even without model confirmation
     # Radar points closer than 0.75, are almost always glitches on toyota radars
-    return abs(self.yRel) < 1.0 and (v_ego < V_EGO_STATIONARY) and (RADAR_GLITCH_DREL < self.dRel < 25)
+    return self.in_low_speed_area() and (v_ego < V_EGO_STATIONARY)
+
+  def in_low_speed_area(self):
+    return abs(self.yRel) < 1.0 and (0.75 < self.dRel < 25)
 
   def is_moving(self):
     return self.vLeadK >= 1
@@ -161,7 +163,7 @@ class Track:
 
   # FrogPilot variables
   def potential_adjacent_lead(self, left: bool, model_data: capnp._DynamicStructReader):
-    if not self.is_moving() or self.leadTrackID == self.identifier:
+    if self.vLeadK < 1 or self.leadTrackID == self.identifier:
       return False
 
     far_left_lane = np.interp(self.dRel, model_data.laneLines[0].x, model_data.laneLines[0].y)
@@ -205,7 +207,7 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, model_
   if track_is_sane(track):
     if (stopping_flags.RADARD_NEAREST_RETURN and v_ego >= V_EGO_STATIONARY and not track.is_moving()
         and model_data.meta.laneChangeState == LaneChangeState.off):
-      nearer = [c for c in tracks.values() if RADAR_GLITCH_DREL < c.dRel < track.dRel - NEAREST_RETURN_MIN_M and not c.is_moving()
+      nearer = [c for c in tracks.values() if c.in_low_speed_area() and c.dRel < track.dRel - NEAREST_RETURN_MIN_M and not c.is_moving()
                 and track.dRel - c.dRel <= NEAREST_RETURN_MAX_M and abs(c.yRel - track.yRel) < NEAREST_RETURN_Y_M
                 and abs(c.vRel - track.vRel) < NEAREST_RETURN_V_MPS]
       track = min(nearer, key=lambda c: c.dRel, default=track)

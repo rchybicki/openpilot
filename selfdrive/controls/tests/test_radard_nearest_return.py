@@ -163,6 +163,18 @@ def test_a_return_in_the_radar_glitch_range_does_not_switch(monkeypatch):
   assert (lead['radarTrackId'], lead['dRel']) == (1, 3.0)
 
 
+@pytest.mark.parametrize('match, nearer', [((1, 12.0, 0.8), (2, 9.0, 1.2)), ((1, 29.0, 0.0), (2, 26.0, 0.1))])
+@pytest.mark.parametrize('v_ego', [3.97, 3.99, 4.0, 4.01, 4.2])
+def test_a_return_outside_the_low_speed_area_keeps_the_match_on_both_sides_of_the_stationary_speed(monkeypatch, match, nearer, v_ego):
+  points = [(*match, -v_ego, True), (*nearer, -v_ego, True)]
+  out = {}
+  for flag in (False, True):
+    monkeypatch.setattr(stopping_flags, 'RADARD_NEAREST_RETURN', flag)
+    lead = lead_one(points, model_lead(match[1] + radard.RADAR_TO_CAMERA, y=-match[2]), v_ego=v_ego)
+    out[flag] = (lead['radarTrackId'], lead['dRel'])
+  assert out[True] == out[False] == (1, match[1])
+
+
 @pytest.mark.parametrize('flag, expected', [(False, (1, 10.0)), (True, (2, 7.0))])
 def test_cost_stationary_clutter_in_front_of_a_stopped_lead_is_published_as_the_lead(monkeypatch, flag, expected):
   monkeypatch.setattr(stopping_flags, 'RADARD_NEAREST_RETURN', flag)
