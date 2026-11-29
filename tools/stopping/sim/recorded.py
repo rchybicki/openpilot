@@ -4,7 +4,9 @@ finding 5): decoded with that cereal they read wrong values without an error, wh
 
 A tree whose cereal is this schema decodes the logs with its own cereal, as before. Any other tree decodes the FrogPilot events with
 this copy (the sim reads them, recorded-only fields included) and the rest with its own cereal; to_tree copies a FrogPilot event by
-field name into the tree's schema where production code reads it."""
+field name into the tree's schema where production code reads it. A log the new base recorded (it has frogpilotProcessState, a member
+the old base's Event never had) decodes with the tree's cereal; its FrogPilot events are copied by field name into this schema, and
+frogpilotPlan carries the toggles of the latest frogpilotProcessState in frogpilotToggles, where the old base logged them."""
 import bz2
 import functools
 from pathlib import Path
@@ -44,7 +46,16 @@ def read_events(raw):
   if tree_is_recorded():
     return events
   custom = custom_services()
-  return [r if r.which() in custom else t for t, r in zip(events, log().Event.read_multiple_bytes(raw), strict=True)]
+  states = [e.frogpilotProcessState.frogpilotToggles for e in events if e.which() == 'frogpilotProcessState']
+  if not states:
+    return [r if r.which() in custom else t for t, r in zip(events, log().Event.read_multiple_bytes(raw), strict=True)]
+  toggles, out = next((t for t in states if t), ''), []
+  for e in events:
+    w = e.which()
+    if w == 'frogpilotProcessState':
+      toggles = e.frogpilotProcessState.frogpilotToggles or toggles
+    out.append(_copy(e, log().Event, {'frogpilotToggles': toggles} if w == 'frogpilotPlan' and toggles else {}).as_reader() if w in custom else e)
+  return out
 
 
 def read_rlog(path):
