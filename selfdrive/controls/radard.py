@@ -35,6 +35,7 @@ NEAREST_RETURN_MIN_M = 0.3
 NEAREST_RETURN_MAX_M = 4.0
 NEAREST_RETURN_Y_M = 0.5
 NEAREST_RETURN_V_MPS = 0.5
+NEAREST_RETURN_VLEADK_MPS = 0.05
 NEAREST_RETURN_ALEADK_MPS2 = 0.25
 
 SURROGATE_DREL_OFFSET = 40.0
@@ -250,8 +251,8 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
         and model_data.meta.laneChangeState == LaneChangeState.off):
       nearer = [c for c in tracks.values() if c.in_low_speed_area() and c.dRel < track.dRel - NEAREST_RETURN_MIN_M and not c.is_moving()
                 and track.dRel - c.dRel <= NEAREST_RETURN_MAX_M and abs(c.yRel - track.yRel) < NEAREST_RETURN_Y_M
-                and abs(c.vRel - track.vRel) < NEAREST_RETURN_V_MPS and c.aLeadK <= track.aLeadK + NEAREST_RETURN_ALEADK_MPS2
-                and c.aLeadTau.x <= track.aLeadTau.x]
+                and abs(c.vRel - track.vRel) < NEAREST_RETURN_V_MPS and c.vLeadK <= track.vLeadK + NEAREST_RETURN_VLEADK_MPS
+                and c.aLeadK <= track.aLeadK + NEAREST_RETURN_ALEADK_MPS2 and c.aLeadTau.x <= track.aLeadTau.x]
       if nearer:
         lead_dict = min(nearer, key=lambda c: c.dRel).get_RadarState(lead_msg.prob)
     low_speed_tracks = [c for c in tracks.values() if c.potential_low_speed_lead(v_ego)]

@@ -165,9 +165,10 @@ def tracked(tid, d, speeds, v_ego):
 
 @pytest.mark.parametrize('match_speeds, nearer_speeds, nearer_d', [
   ([3.65 - 0.075 * k for k in range(41)], [0.9] * 41, 11.6),
+  ([0.0] * 41, [0.95] * 40 + [0.45], 11.6),
   ([2.1] * 20 + [2.1 - 0.03 * k for k in range(1, 41)], [1.55] * 29 + [1.55 - 0.02 * k for k in range(1, 32)], 11.65),
 ])
-def test_a_nearer_return_whose_filter_brakes_less_or_longer_keeps_the_match(monkeypatch, match_speeds, nearer_speeds, nearer_d):
+def test_a_nearer_return_whose_filter_is_faster_brakes_less_or_longer_keeps_the_match(monkeypatch, match_speeds, nearer_speeds, nearer_d):
   out = {}
   for flag in (False, True):
     monkeypatch.setattr(stopping_flags, 'RADARD_NEAREST_RETURN', flag)
