@@ -147,7 +147,10 @@ class Track:
   def potential_low_speed_lead(self, v_ego: float):
     # stop for stuff in front of you and low speed, even without model confirmation
     # Radar points closer than 0.75, are almost always glitches on toyota radars
-    return abs(self.yRel) < 1.0 and (v_ego < V_EGO_STATIONARY) and (0.75 < self.dRel < 25)
+    return abs(self.yRel) < 1.0 and (v_ego < V_EGO_STATIONARY) and (RADAR_GLITCH_DREL < self.dRel < 25)
+
+  def is_moving(self):
+    return self.vLeadK >= 1
 
   def is_potential_fcw(self, model_prob: float):
     return model_prob > .9
@@ -158,7 +161,7 @@ class Track:
 
   # FrogPilot variables
   def potential_adjacent_lead(self, left: bool, model_data: capnp._DynamicStructReader):
-    if self.vLeadK < 1 or self.leadTrackID == self.identifier:
+    if not self.is_moving() or self.leadTrackID == self.identifier:
       return False
 
     far_left_lane = np.interp(self.dRel, model_data.laneLines[0].x, model_data.laneLines[0].y)
@@ -200,8 +203,9 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, model_
   # if no 'sane' match is found return -1
   # stationary radar points can be false positives
   if track_is_sane(track):
-    if stopping_flags.RADARD_NEAREST_RETURN:
-      nearer = [c for c in tracks.values() if RADAR_GLITCH_DREL < c.dRel < track.dRel - NEAREST_RETURN_MIN_M
+    if (stopping_flags.RADARD_NEAREST_RETURN and v_ego >= V_EGO_STATIONARY and not track.is_moving()
+        and model_data.meta.laneChangeState == LaneChangeState.off):
+      nearer = [c for c in tracks.values() if RADAR_GLITCH_DREL < c.dRel < track.dRel - NEAREST_RETURN_MIN_M and not c.is_moving()
                 and track.dRel - c.dRel <= NEAREST_RETURN_MAX_M and abs(c.yRel - track.yRel) < NEAREST_RETURN_Y_M
                 and abs(c.vRel - track.vRel) < NEAREST_RETURN_V_MPS]
       track = min(nearer, key=lambda c: c.dRel, default=track)
