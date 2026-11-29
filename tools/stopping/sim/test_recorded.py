@@ -39,15 +39,19 @@ def old_base_log():
   return ev.to_bytes()
 
 
+def plan_stops(events):
+  return [json.loads(e.frogpilotPlan.frogpilotToggles)['stop'] for e in events if e.which() == 'frogpilotPlan']
+
+
 @pytest.mark.skipif(recorded.tree_is_recorded(), reason='the tree decodes the logs with the recording schema')
 def test_a_new_base_log_reads_its_frogpilot_events_in_the_recorded_schema_with_the_latest_toggles():
-  events = recorded.read_events(new_base_log())
+  events = recorded.read_events(new_base_log(), previous=lambda: json.dumps({'stop': 0}))
 
   assert [e.which() for e in events] == ['frogpilotPlan', 'carState', 'frogpilotProcessState', 'frogpilotPlan', 'frogpilotProcessState',
                                          'frogpilotPlan']
   plans = [e for e in events if e.which() == 'frogpilotPlan']
   assert all(recorded.is_recorded(p) for p in plans)
-  assert [json.loads(p.frogpilotPlan.frogpilotToggles)['stop'] for p in plans] == [1, 1, 2]
+  assert plan_stops(events) == [0, 1, 2]
   assert [p.logMonoTime for p in plans] == [1, 4, 6]
   for k, v in PLAN.items():
     assert getattr(plans[0].frogpilotPlan, k) == pytest.approx(v), k
@@ -62,3 +66,18 @@ def test_an_old_base_log_keeps_its_own_frogpilot_plan():
   assert recorded.is_recorded(plan)
   assert json.loads(plan.frogpilotPlan.frogpilotToggles) == {'stop': 9}
   assert plan.frogpilotPlan.increasedStoppedDistance == pytest.approx(2.5)
+
+
+@pytest.mark.skipif(recorded.tree_is_recorded(), reason='the tree decodes the logs with the recording schema')
+def test_without_an_earlier_state_a_plan_keeps_the_files_first_state():
+  assert plan_stops(recorded.read_events(new_base_log())) == [1, 1, 2]
+
+
+@pytest.mark.skipif(recorded.tree_is_recorded(), reason='the tree decodes the logs with the recording schema')
+def test_a_plan_before_a_segments_first_state_takes_the_previous_segments_last_state(tmp_path):
+  for seg, msgs in ((0, (new_state(1, {'stop': 4}), new_plan(2), new_state(3, {'stop': 5}))), (1, (new_plan(4), new_state(5, {'stop': 6}), new_plan(6)))):
+    (tmp_path / f'route--{seg}').mkdir()
+    (tmp_path / f'route--{seg}' / 'rlog').write_bytes(b''.join(m.to_bytes() for m in msgs))
+
+  assert plan_stops(recorded.read_rlog(tmp_path / 'route--1' / 'rlog')) == [5, 6]
+  assert plan_stops(recorded.read_rlog(tmp_path / 'route--0' / 'rlog')) == [4]

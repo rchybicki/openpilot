@@ -6,7 +6,10 @@ A tree whose cereal is this schema decodes the logs with its own cereal, as befo
 this copy (the sim reads them, recorded-only fields included) and the rest with its own cereal; to_tree copies a FrogPilot event by
 field name into the tree's schema where production code reads it. A log the new base recorded (it has frogpilotProcessState, a member
 the old base's Event never had) decodes with the tree's cereal; its FrogPilot events are copied by field name into this schema, and
-frogpilotPlan carries the toggles of the latest frogpilotProcessState in frogpilotToggles, where the old base logged them."""
+frogpilotPlan carries the toggles of the latest frogpilotProcessState in frogpilotToggles, where the old base logged them. A plan
+before the file's first state carries the previous segment's last state (read_rlog: the route's segment n - 1); without an earlier
+state anywhere (segment 0, or the previous file is missing) it keeps the file's first state, the car's boot toggles, because an empty
+value would send radard's toggle reader to the host's Params."""
 import bz2
 import functools
 from pathlib import Path
@@ -40,7 +43,7 @@ def custom_services():
   return frozenset(out)
 
 
-def read_events(raw):
+def read_events(raw, previous=lambda: ''):
   from cereal import log as tree
   events = list(tree.Event.read_multiple_bytes(raw))
   if tree_is_recorded():
@@ -49,23 +52,39 @@ def read_events(raw):
   states = [e.frogpilotProcessState.frogpilotToggles for e in events if e.which() == 'frogpilotProcessState']
   if not states:
     return [r if r.which() in custom else t for t, r in zip(events, log().Event.read_multiple_bytes(raw), strict=True)]
-  toggles, out = next((t for t in states if t), ''), []
+  toggles, out = None, []
   for e in events:
     w = e.which()
     if w == 'frogpilotProcessState':
       toggles = e.frogpilotProcessState.frogpilotToggles or toggles
+    elif w == 'frogpilotPlan' and toggles is None:
+      toggles = previous() or next((t for t in states if t), '')
     out.append(_copy(e, log().Event, {'frogpilotToggles': toggles} if w == 'frogpilotPlan' and toggles else {}).as_reader() if w in custom else e)
   return out
 
 
-def read_rlog(path):
-  """The events of one log file (.zst, .bz2 or plain)."""
+def _decompress(path):
   data = Path(path).read_bytes()
   if str(path).endswith('.zst'):
-    data = zstandard.ZstdDecompressor().decompress(data, max_output_size=int(1.5e9))
-  elif str(path).endswith('.bz2'):
-    data = bz2.decompress(data)
-  return read_events(data)
+    return zstandard.ZstdDecompressor().decompress(data, max_output_size=int(1.5e9))
+  if str(path).endswith('.bz2'):
+    return bz2.decompress(data)
+  return data
+
+
+@functools.lru_cache(maxsize=64)
+def _last_toggles(path):
+  from cereal import log as tree
+  states = [e.frogpilotProcessState.frogpilotToggles for e in tree.Event.read_multiple_bytes(_decompress(path)) if e.which() == 'frogpilotProcessState']
+  return next((t for t in reversed(states) if t), '')
+
+
+def read_rlog(path):
+  """The events of one log file (.zst, .bz2 or plain)."""
+  p = Path(path)
+  route, _, seg = p.parent.name.rpartition('--')
+  prev = p.parent.with_name(f'{route}--{int(seg) - 1}') / p.name if route and seg.isdigit() and int(seg) > 0 else None
+  return read_events(_decompress(p), lambda: _last_toggles(str(prev)) if prev is not None and prev.is_file() else '')
 
 
 def _fill(builder, d):
