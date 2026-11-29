@@ -4550,20 +4550,24 @@ Branch cyc1018-release (worktree ~/.route_sync/work/cyc_1018/release/wt), BASE d
 ### 2026-11-29: RADARD_NEAREST_RETURN (NEAR), flag True for a car trial
 
 Branch cyc1129-nearest-return, BASE origin/!my-fp-1031 3e6a13c31b. Build report ~/.route_sync/work/cyc_1129/build/REPORT.md;
-decisions PLAN 65c-65h (~/.route_sync/corpus/cycle_20261009/PLAN.md).
+decisions PLAN 65c-65l (~/.route_sync/corpus/cycle_20261009/PLAN.md).
 - What: radard, leadOne only (get_lead's low-speed override block). At ego >= 4 m/s with laneChangeState off, a stopped vision match
-  (vLeadK < 1) is replaced by the nearest stopped return 0.3-4.0 m nearer, within 0.5 m lateral and inside the low-speed area
-  (|y| < 1, 0.75 < d < 25). The return must not be faster or brake less: raw vRel within 0.5 m/s, vLeadK <= match + 0.05,
-  aLeadK <= match + 0.25, aLeadTau <= match for a braking return (>= for any other). leadTwo, speeds below 4 m/s and lane changes
-  are unchanged.
-- Why: bookmark 00002a0e 1731.70. The vision match moved from the stopped car (track 650819) to its far returns; when the lead came
-  back (12.8 -> 8.9 m in one step) the command slammed to -3.5.
+  (vLeadK < 1) is replaced by the nearest stopped return more than 0.3 m and at most 4.0 m nearer, with a lateral delta < 0.5 m and
+  inside the low-speed area (|y| < 1, 0.75 < d < 25). The rule cannot prove that the return is the same car: it can be stationary
+  clutter. Tolerances on the return versus the match: raw vRel delta < 0.5 m/s, vLeadK <= match + 0.05, aLeadK <= match + 0.25,
+  aLeadTau <= match for a braking return (>= for any other). So the return can be slightly faster or brake slightly less, inside
+  these tolerances. leadTwo, speeds below 4 m/s and lane changes are unchanged.
+- Why: the stop 00002a0e 1731.70 (bookmark at 1736.45). The vision match moved from the stopped car (track 650819) to its far
+  returns; when the published lead came back (12.8 -> 9.5 m in one radar tick) the command went to -3.5. In simulation the flag
+  removes that command; the car trial must confirm it.
 - Evidence: G1 flag off == log on 163,126 / 163,126 ticks. G2 (2a0e_s28, 11 plant cells) rests 3.73-4.37 m (flag off 2.93-3.62),
   no service-owned command <= -2.5. Corpus (4,837 segments): 130 of 781,316 engaged ticks change (0.017 %); the published lead and
   the MPC-predicted obstacle are never farther than flag off's.
 - Accepted costs: 2235_s63 launch +0.18 s (closed-loop simulation); pre-service wire wobble on 2a0e_s28 and 2235_s62 (the slam is
-  gone); q_20f8_1267 rest 5.09 m (4.99); 5 clutter grid rows rest about 2 m farther.
-- Trial rule: drive_report NEAR per drive; the host reads every LOOK stop; each NEAR-changed stop with a launch is re-run closed
-  loop, flag on vs off. Revert = RADARD_NEAREST_RETURN False.
+  gone in simulation); q_20f8_1267 rest 5.09 m against 4.99 (latest measurement; 5.05 at the first acceptance); 5 clutter grid rows
+  rest about 2 m farther.
+- Trial rule (PLAN 65l): drive_report NEAR per drive; the host reads every LOOK stop; each NEAR-changed stop with a launch is re-run
+  closed loop, flag on vs off. Flag False on a NEAR REVERT, or on any of these on a stop with changed lead ticks: a bookmark, a rest
+  < 3.0 m, a launch more than 0.3 s later. Revert = RADARD_NEAREST_RETURN False.
 - Reviews: Astra xhigh round 1 and final head (both DO NOT SHIP; findings fixed in fix rounds 1-5); Opus high fix reviews 1-5,
   the last SHIP.

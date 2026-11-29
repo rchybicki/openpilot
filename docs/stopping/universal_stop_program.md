@@ -1,13 +1,15 @@
 # The universal stop program (opened 2026-08-23, cycle 34)
 
-## NEAR -- 2026-11-29 (PLAN 65c-65h): RADARD_NEAREST_RETURN True (car trial)
+## NEAR -- 2026-11-29 (PLAN 65c-65l): RADARD_NEAREST_RETURN True (car trial)
 
-- radard, leadOne only: at ego >= 4 m/s outside a lane change, a stopped vision match gives way to the nearest stopped return of the
-  same car 0.3-4.0 m nearer (lateral 0.5 m, inside the low-speed area), never a faster or less braking one (raw vRel 0.5 m/s,
-  vLeadK +0.05, aLeadK +0.25, aLeadTau by the sign of the acceleration). Fixes the 00002a0e 1731.70 slam (-3.5 after a 12.8 -> 8.9 m
-  lead jump).
+- radard, leadOne only: at ego >= 4 m/s outside a lane change, a stopped vision match gives way to the nearest stopped return
+  more than 0.3 m and at most 4.0 m nearer (lateral delta < 0.5 m, inside the low-speed area). The rule cannot prove that the
+  return is the same car: it can be stationary clutter. Tolerances on the return versus the match: raw vRel delta < 0.5 m/s,
+  vLeadK +0.05, aLeadK +0.25, aLeadTau by the sign of the acceleration. Target: the stop 00002a0e 1731.70 (bookmark at 1736.45),
+  -3.5 command after the published lead went 12.8 -> 9.5 m in one radar tick; in simulation the flag removes that command.
 - Evidence and accepted costs: docs/stopping/worklog.md 2026-11-29. Trial: drive_report NEAR per drive; the host reads every LOOK
-  stop and re-runs each changed stop with a launch closed loop. Revert = RADARD_NEAREST_RETURN False.
+  stop and re-runs each changed stop with a launch closed loop. Flag False on any of these on a stop with changed lead ticks:
+  a bookmark, a rest < 3.0 m, a launch more than 0.3 s later; also on a NEAR REVERT (PLAN 65l).
 
 ## WS RELEASE -- 2026-10-18 (PLAN section 63): FAST_RELEASE_TO_LANES + STARTING_BLIP_GUARD, both flags True (car trial)
 
