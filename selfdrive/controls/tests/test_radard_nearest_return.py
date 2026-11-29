@@ -156,23 +156,30 @@ def test_a_lane_change_publishes_what_flag_off_publishes(monkeypatch):
   assert out[True] == out[False]
 
 
-def tracked(tid, d, speeds, v_ego):
+def tracked(tid, d, speeds, v_ego, y=0.0):
   track = radard.Track(tid, speeds[0], radard.KalmanParams(DT_MDL))
   for v in speeds:
-    track.update(d, 0.0, v - v_ego, v, True)
+    track.update(d, y, v - v_ego, v, True)
   return track
 
 
-@pytest.mark.parametrize('match_speeds, nearer_speeds, nearer_d', [
-  ([3.65 - 0.075 * k for k in range(41)], [0.9] * 41, 11.6),
-  ([0.0] * 41, [0.95] * 40 + [0.45], 11.6),
-  ([2.1] * 20 + [2.1 - 0.03 * k for k in range(1, 41)], [1.55] * 29 + [1.55 - 0.02 * k for k in range(1, 32)], 11.65),
+@pytest.mark.parametrize('match_speeds, nearer_speeds, nearer_d, nearer_y', [
+  pytest.param([3.65 - 0.075 * k for k in range(41)], [0.9] * 41, 11.6, 0.0, id='braking'),
+  pytest.param([0.0] * 41, [0.95] * 40 + [0.45], 11.6, 0.0, id='vLeadK'),
+  pytest.param([2.1] * 20 + [2.1 - 0.03 * k for k in range(1, 41)], [1.55] * 29 + [1.55 - 0.02 * k for k in range(1, 32)], 11.65, 0.0, id='tau_braking'),
+  pytest.param([0.0] * 34 + [0.03 * k for k in range(1, 27)], [-0.4] * 30 + [-0.4 + 0.04 * k for k in range(1, 31)], 11.69, 0.0, id='tau_accelerating'),
+  pytest.param([1.0 - 0.03 * k for k in range(26)], [0.28] * 41, 11.6, 0.0, id='aLeadK'),
+  pytest.param([0.9] * 41, [0.3] * 41, 11.6, 0.0, id='vRel'),
+  pytest.param([0.0] * 41, [0.0] * 41, 11.6, 0.6, id='yRel'),
+  pytest.param([0.0] * 41, [0.0] * 41, 11.8, 0.0, id='min_spacing'),
+  pytest.param([0.97] * 41, [1.01] * 41, 11.6, 0.0, id='nearer_moving'),
+  pytest.param([1.2] * 41, [0.9] * 41, 11.6, 0.0, id='match_moving'),
 ])
-def test_a_nearer_return_whose_filter_is_faster_brakes_less_or_longer_keeps_the_match(monkeypatch, match_speeds, nearer_speeds, nearer_d):
+def test_a_nearer_return_that_fails_one_condition_keeps_the_match(monkeypatch, match_speeds, nearer_speeds, nearer_d, nearer_y):
   out = {}
   for flag in (False, True):
     monkeypatch.setattr(stopping_flags, 'RADARD_NEAREST_RETURN', flag)
-    tracks = {1: tracked(1, 12.0, match_speeds, 5.0), 2: tracked(2, nearer_d, nearer_speeds, 5.0)}
+    tracks = {1: tracked(1, 12.0, match_speeds, 5.0), 2: tracked(2, nearer_d, nearer_speeds, 5.0, nearer_y)}
     lead = radard.get_lead(5.0, True, tracks, model_lead(13.52, v=match_speeds[-1]), 5.0, model_in(LaneChangeState.off),
                            SimpleNamespace(increasedStoppedDistance=0.0), SimpleNamespace(lead_detection_probability=0.35))
     out[flag] = (lead['radarTrackId'], lead['aLeadK'], lead['aLeadTau'])
