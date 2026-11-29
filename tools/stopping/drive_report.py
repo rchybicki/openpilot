@@ -58,7 +58,7 @@ TRIALS = {'RELEASE_END_STOPPED_LEAD_REHOLD': dict(name='E3', ref='2e39594627', d
           'LAUNCH_FOLLOW': dict(name='LAUNCH', ref='64b4fd9d53', doc='~/.route_sync/work/cyc_1017/launchc/REPORT.md (TRIALS)'),
           'FAST_RELEASE_TO_LANES': dict(name='REL', ref='85480ed5cb', doc='~/.route_sync/work/cyc_1018/release/PROPOSAL.md (A, TRIALS)'),
           'STARTING_BLIP_GUARD': dict(name='BLIP', ref='85480ed5cb', doc='~/.route_sync/work/cyc_1018/release/PROPOSAL.md (B, TRIALS)'),
-          'RADARD_NEAREST_RETURN': dict(name='NEAR', ref='95c0f4bf79', doc='~/.route_sync/work/cyc_1129/build/REPORT.md (NEAR trial rules)')}
+          'RADARD_NEAREST_RETURN': dict(name='NEAR', ref='b2d0b9c113', doc='~/.route_sync/work/cyc_1129/build/REPORT.md (NEAR trial rules)')}
 # LAND per-drive rules (cyc_1013/landing/PROPOSAL.md section 5): golden = swing <= 0.675 (the engaged p5 of 86 lead stops 2226..228f); KEEP needs
 # >= 30 % golden among the eased stops (from 3 eased stops on, all measured), no stall, no roll after the stop, no rest or min gap below
 # 3.0 m on any lead stop; eased = the command rose >= 0.02 above its value at 0.45 m/s (above A_FLOOR when the creep guard held it,
@@ -2022,7 +2022,7 @@ def markdown_rel(rep, tr):
 
 
 NEAR = dict(rest_floor=3.0, far_rest=5.0, window=30.0, stopped_v=1.0, moving_v=0.3, flip_abs=2, flip_per_min=1.0,
-            flip_frac=0.10, span_m=4.1, release_after=0.3, release_search=3.0, launch_late=0.3, launch_gap=0.3)
+            flip_frac=0.10, span_m=4.1, release_search=3.0, launch_late=0.3, launch_gap=0.3)
 
 
 def near_flips(tid, status, mask):
@@ -2035,9 +2035,11 @@ def near_more_flips(on, off, minutes):
 
 
 def near_release(arm, t_ws, t_launch):
-  lt, wire = arm['lc_t'], arm['lc_wire']
-  k = np.flatnonzero((lt > t_ws + NEAR['release_after']) & (lt <= t_launch + NEAR['release_search']) & (wire >= 0.0))
-  return float(lt[k[0]]) if len(k) else None
+  lt, ph = arm['lc_t'], arm['lc_phase']
+  w = (lt > t_ws) & (lt <= t_launch + NEAR['release_search'])
+  hold = np.flatnonzero(w & (ph == PHASES.index('HOLD')))
+  out = np.flatnonzero(w & (lt > lt[hold[0]]) & (ph != PHASES.index('HOLD'))) if len(hold) else []
+  return float(lt[out[0]]) if len(out) else None
 
 
 def trial_near(flag, T, base, live, fv, spans, stops, R, log):
@@ -2046,7 +2048,7 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
   off = run_arm(base, {flag: False}, spans, log, kind='radar')
   tr = dict(flag=flag, name=T['name'], in_build=fv, mode='live' if live else 'counterfactual', base=base[:10], stops=[], spans_failed=[],
             looks=[], changed=0, changed_stopped=0, certified=0, minutes=0.0, appr_minutes=0.0, flips_on=0, flips_off=0, appr_flips_on=0,
-            appr_flips_off=0, log_mismatch=0)
+            appr_flips_off=0, log_mismatch=0, unmatched=[])
   for sp in spans:
     a, b = on.get(sp['span']), off.get(sp['span'])
     if not all(isinstance(x, dict) for x in (a, b)) or not np.array_equal(a['ns'], b['ns']):
@@ -2069,7 +2071,9 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
     if live:
       tr['log_mismatch'] += int(np.sum(eng & ((a['rs_l1_status'] != a['log_l1_status']) | (a['rs_l1_radarTrackId'] != a['log_l1_radarTrackId'])
                                              | (np.abs(d_on - a['log_l1_dRel']) > 1e-4) | (np.abs(a['rs_l1_vLead'] - a['log_l1_vLead']) > 1e-4)
-                                             | (np.abs(a['rs_l2_dRel'] - a['log_l2_dRel']) > 1e-4))))
+                                             | (np.abs(a['rs_l1_aLeadK'] - a['log_l1_aLeadK']) > 1e-4) | (np.abs(a['rs_l2_dRel'] - a['log_l2_dRel']) > 1e-4))))
+    if any(int(x['lc_lead_read']) == 0 or int(x['lc_plan_matched']) == 0 for x in (a, b)):
+      tr['unmatched'].append(sp['span'])
     auth = (StoppingLeadAuthority(), StoppingLeadAuthority())
     for k in range(len(t)):
       cert = [x.update(v_ego=float(arm['v_ego'][k]), lead_status=bool(eng[k] and arm['rs_l1_status'][k] > 0.5),
@@ -2078,10 +2082,16 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
       tr['certified'] += bool(eng[k] and cert[0] and not cert[1])
     big = ch & (a['rs_l1_status'] > 0.5) & (b['rs_l1_status'] > 0.5) & (np.abs(d_on - d_off) > NEAR['span_m'])
     tr['looks'] += [f'{x:.2f}: lead moved {d_on[k] - d_off[k]:+.2f} m (outside the 4 m rule)' for k, x in zip(np.flatnonzero(big), t[big], strict=True)]
+    left_out = [(f"{s['t_ws']:.2f}", s['t_ws'], None, 'driver-rescued approach') for s in engaged_stops(R, interrupted=True)
+                if sp['lo'] <= s['t_ws'] <= sp['hi']]
     for st in stops:
       m = st['m']
-      if (st.get('span') != sp['span'] or st.get('kind') != 'stop' or not m.get('lead_at_stop')
-          or abs(m.get('vlead_at_stop') or 0.0) >= NEAR['stopped_v']):
+      if st.get('span') != sp['span']:
+        continue
+      reason = ('not a wheel stop' if st.get('kind') != 'stop' else 'no lead at the wheel stop' if not m.get('lead_at_stop') else
+                f"lead {m.get('vlead_at_stop'):+.2f} m/s at the wheel stop" if abs(m.get('vlead_at_stop') or 0.0) >= NEAR['stopped_v'] else None)
+      if reason:
+        left_out.append((st['id'], st['t_ws'], m.get('rest'), reason))
         continue
       t_ws, t_launch = st['t_ws'], m.get('t_launch')
       row = dict(id=st['id'], rest=m.get('rest'), changed=int((ch & (t >= t_ws - NEAR['window']) & (t <= t_ws)).sum()),
@@ -2121,6 +2131,11 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
           elif dt > 0.0:
             row['look'].append(f'release {dt:+.2f} s later than flag-off')
       row['verdict'] = (('REVERT' if live else 'FAIL') if row['why'] else 'NOT JUDGED' if row['unjudged'] else 'LOOK' if row['look'] else 'PASS')
+    for sid, t_ws, rest, reason in left_out:
+      n = int((ch & (t >= t_ws - NEAR['window']) & (t <= t_ws)).sum())
+      if n:
+        tr['stops'].append(dict(id=sid, rest=rest, changed=n, bookmark=False, launch=None, why=[], look=[], unjudged=[f'left out: {reason}'],
+                                verdict='NOT JUDGED'))
   trips = [f"stop {r['id']}: {'; '.join(r['why'])}" for r in tr['stops'] if r['why']]
   if near_more_flips(tr['flips_on'], tr['flips_off'], tr['minutes']):
     trips.append(f"identity flips {tr['flips_on']} vs flag-off {tr['flips_off']} in {tr['minutes']:.1f} engaged min")
@@ -2132,7 +2147,7 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
   looks += [f"{tr['certified']} ticks certified for stopping authority with the flag, not without"] if tr['certified'] else []
   tr['looks'] = looks
   unjudged = [r for r in tr['stops'] if r['unjudged'] and r['changed']]
-  tr['verdict'] = ('REVERT' if tr['revert'] else 'FAIL' if trips else 'INCOMPLETE' if tr['spans_failed'] or tr['log_mismatch'] else
+  tr['verdict'] = ('REVERT' if tr['revert'] else 'FAIL' if trips else 'INCOMPLETE' if tr['spans_failed'] or tr['log_mismatch'] or tr['unmatched'] else
                    'LOOK' if looks else 'NOT JUDGED' if not tr['changed_stopped'] or unjudged else 'KEEP')
   return tr
 
@@ -2143,8 +2158,9 @@ def markdown_near(rep, tr):
        f"; changed engaged lead ticks {tr['changed']} (stopped lead {tr['changed_stopped']}), identity flips {tr['flips_on']} vs flag-off " +
        f"{tr['flips_off']} in {tr['minutes']:.1f} engaged min, stopped-lead approach flips {tr['appr_flips_on']} vs {tr['appr_flips_off']}, " +
        f"certified with the flag only {tr['certified']} ticks"]
-  if tr['spans_failed'] or tr['log_mismatch']:
-    L.append(f"- INCOMPLETE: spans without a radar re-run {tr['spans_failed']}, flag-on re-run vs log mismatching ticks {tr['log_mismatch']}")
+  if tr['spans_failed'] or tr['log_mismatch'] or tr['unmatched']:
+    L.append(f"- INCOMPLETE: spans without a radar re-run {tr['spans_failed']}, flag-on re-run vs log mismatching ticks {tr['log_mismatch']}, "
+             + f"spans with no matched controller lead or planner frame {tr['unmatched']}")
   L += [f'- LOOK {x}' for x in tr['looks']]
   L += ['', f"| stop | bookmarked | rest | changed ticks ({NEAR['window']:.0f} s) | release vs flag-off (s, gap m) | verdict |", '|---|---|---|---|---|---|']
   for r in tr['stops']:
