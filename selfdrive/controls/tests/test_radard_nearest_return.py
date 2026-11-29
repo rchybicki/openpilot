@@ -83,10 +83,9 @@ def test_flag_on_keeps_the_true_track_of_the_stopped_car_on_2a0e(monkeypatch):
   for tick, (one, two) in zip(FIXTURE['ticks'], fixture_leads(monkeypatch, True), strict=True):
     true_d = next(p[1] for p in tick['points'] if p[0] == TRUE_TRACK)
     assert (one['radarTrackId'], one['dRel']) == (TRUE_TRACK, pytest.approx(true_d)), tick['t']
-    if tick['v_ego'] >= radard.V_EGO_STATIONARY:
-      assert (two['radarTrackId'], two['dRel']) == (TRUE_TRACK, pytest.approx(true_d)), tick['t']
+    assert fields(two) == fields(tick['lead_two']), tick['t']
     if tick['t'] < 1728.45 or tick['v_ego'] < radard.V_EGO_STATIONARY:
-      assert (fields(one), fields(two)) == (fields(tick['lead_one']), fields(tick['lead_two'])), tick['t']
+      assert fields(one) == fields(tick['lead_one']), tick['t']
 
 
 def test_flag_on_never_publishes_a_farther_or_faster_lead_on_2a0e(monkeypatch):
@@ -94,6 +93,8 @@ def test_flag_on_never_publishes_a_farther_or_faster_lead_on_2a0e(monkeypatch):
   for (a, _), (b, _) in zip(off, on, strict=True):
     assert b['dRel'] <= a['dRel'] + 1e-9
     assert b['vLead'] <= a['vLead'] + radard.NEAREST_RETURN_V_MPS
+    assert b['vLeadK'] <= a['vLeadK'] + radard.NEAREST_RETURN_VLEADK_MPS
+    assert b['aLeadK'] <= a['aLeadK'] + radard.NEAREST_RETURN_ALEADK_MPS2
 
 
 V_EGO = 20.0
@@ -155,6 +156,39 @@ def test_a_lane_change_publishes_what_flag_off_publishes(monkeypatch):
     monkeypatch.setattr(stopping_flags, 'RADARD_NEAREST_RETURN', flag)
     out[flag] = lane_change.run_case('exempt')
   assert out[True] == out[False]
+
+
+def tracked(tid, d, speeds, v_ego):
+  track = radard.Track(tid, speeds[0], radard.KalmanParams(DT_MDL))
+  for v in speeds:
+    track.update(d, 0.0, v - v_ego, v, True)
+  return track
+
+
+@pytest.mark.parametrize('match_speeds, nearer_speeds', [
+  ([3.65 - 0.075 * k for k in range(41)], [0.9] * 41),
+  ([0.0] * 41, [0.95] * 40 + [0.45]),
+])
+def test_a_nearer_return_whose_filter_is_faster_or_brakes_less_keeps_the_match(monkeypatch, match_speeds, nearer_speeds):
+  out = {}
+  for flag in (False, True):
+    monkeypatch.setattr(stopping_flags, 'RADARD_NEAREST_RETURN', flag)
+    tracks = {1: tracked(1, 12.0, match_speeds, 5.0), 2: tracked(2, 11.6, nearer_speeds, 5.0)}
+    lead = radard.get_lead(5.0, True, tracks, model_lead(13.52, v=match_speeds[-1]), 5.0, model_in(LaneChangeState.off),
+                           SimpleNamespace(increasedStoppedDistance=0.0), SimpleNamespace(lead_detection_probability=0.35))
+    out[flag] = (lead['radarTrackId'], lead['vLeadK'], lead['aLeadK'])
+  assert out[True] == out[False] and out[True][0] == 1
+
+
+@pytest.mark.parametrize('v_ego', [3.9, 4.2, 6.0])
+def test_lead_two_publishes_what_flag_off_publishes(monkeypatch, v_ego):
+  out = {}
+  for flag in (False, True):
+    monkeypatch.setattr(stopping_flags, 'RADARD_NEAREST_RETURN', flag)
+    tracks = tracks_of([(1, 10.0, 0.0, -v_ego, True), (2, 8.0, 0.1, -v_ego, True)], v_ego)
+    out[flag] = radard.get_lead(v_ego, True, tracks, model_lead(11.5), v_ego, model_in(LaneChangeState.off), SimpleNamespace(increasedStoppedDistance=0.0),
+                                SimpleNamespace(lead_detection_probability=0.35), low_speed_override=False)
+  assert out[True] == out[False] and out[True]['radarTrackId'] == 1
 
 
 def test_a_return_in_the_radar_glitch_range_does_not_switch(monkeypatch):

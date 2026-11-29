@@ -35,6 +35,8 @@ NEAREST_RETURN_MIN_M = 0.3
 NEAREST_RETURN_MAX_M = 4.0
 NEAREST_RETURN_Y_M = 0.5
 NEAREST_RETURN_V_MPS = 0.5
+NEAREST_RETURN_VLEADK_MPS = 0.05
+NEAREST_RETURN_ALEADK_MPS2 = 0.25
 
 SURROGATE_DREL_OFFSET = 40.0
 SURROGATE_VLEAD_DELTA = 5.0
@@ -205,12 +207,6 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, model_
   # if no 'sane' match is found return -1
   # stationary radar points can be false positives
   if track_is_sane(track):
-    if (stopping_flags.RADARD_NEAREST_RETURN and v_ego >= V_EGO_STATIONARY and not track.is_moving()
-        and model_data.meta.laneChangeState == LaneChangeState.off):
-      nearer = [c for c in tracks.values() if c.in_low_speed_area() and c.dRel < track.dRel - NEAREST_RETURN_MIN_M and not c.is_moving()
-                and track.dRel - c.dRel <= NEAREST_RETURN_MAX_M and abs(c.yRel - track.yRel) < NEAREST_RETURN_Y_M
-                and abs(c.vRel - track.vRel) < NEAREST_RETURN_V_MPS]
-      track = min(nearer, key=lambda c: c.dRel, default=track)
     return track
   else:
     return None
@@ -251,6 +247,14 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
     lead_dict = get_RadarState_from_vision(lead_msg, v_ego, model_v_ego)
 
   if low_speed_override:
+    if (track is not None and stopping_flags.RADARD_NEAREST_RETURN and v_ego >= V_EGO_STATIONARY and not track.is_moving()
+        and model_data.meta.laneChangeState == LaneChangeState.off):
+      nearer = [c for c in tracks.values() if c.in_low_speed_area() and c.dRel < track.dRel - NEAREST_RETURN_MIN_M and not c.is_moving()
+                and track.dRel - c.dRel <= NEAREST_RETURN_MAX_M and abs(c.yRel - track.yRel) < NEAREST_RETURN_Y_M
+                and abs(c.vRel - track.vRel) < NEAREST_RETURN_V_MPS and c.vLeadK <= track.vLeadK + NEAREST_RETURN_VLEADK_MPS
+                and c.aLeadK <= track.aLeadK + NEAREST_RETURN_ALEADK_MPS2]
+      if nearer:
+        lead_dict = min(nearer, key=lambda c: c.dRel).get_RadarState(lead_msg.prob)
     low_speed_tracks = [c for c in tracks.values() if c.potential_low_speed_lead(v_ego)]
     if len(low_speed_tracks) > 0:
       closest_track = min(low_speed_tracks, key=lambda c: c.dRel)
