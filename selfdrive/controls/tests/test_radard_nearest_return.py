@@ -93,8 +93,6 @@ def test_flag_on_never_publishes_a_farther_or_faster_lead_on_2a0e(monkeypatch):
   for (a, _), (b, _) in zip(off, on, strict=True):
     assert b['dRel'] <= a['dRel'] + 1e-9
     assert b['vLead'] <= a['vLead'] + radard.NEAREST_RETURN_V_MPS
-    assert b['vLeadK'] <= a['vLeadK'] + radard.NEAREST_RETURN_VLEADK_MPS
-    assert b['aLeadK'] <= a['aLeadK'] + radard.NEAREST_RETURN_ALEADK_MPS2
 
 
 V_EGO = 20.0
@@ -165,18 +163,18 @@ def tracked(tid, d, speeds, v_ego):
   return track
 
 
-@pytest.mark.parametrize('match_speeds, nearer_speeds', [
-  ([3.65 - 0.075 * k for k in range(41)], [0.9] * 41),
-  ([0.0] * 41, [0.95] * 40 + [0.45]),
+@pytest.mark.parametrize('match_speeds, nearer_speeds, nearer_d', [
+  ([3.65 - 0.075 * k for k in range(41)], [0.9] * 41, 11.6),
+  ([2.1] * 20 + [2.1 - 0.03 * k for k in range(1, 41)], [1.55] * 29 + [1.55 - 0.02 * k for k in range(1, 32)], 11.65),
 ])
-def test_a_nearer_return_whose_filter_is_faster_or_brakes_less_keeps_the_match(monkeypatch, match_speeds, nearer_speeds):
+def test_a_nearer_return_whose_filter_brakes_less_or_longer_keeps_the_match(monkeypatch, match_speeds, nearer_speeds, nearer_d):
   out = {}
   for flag in (False, True):
     monkeypatch.setattr(stopping_flags, 'RADARD_NEAREST_RETURN', flag)
-    tracks = {1: tracked(1, 12.0, match_speeds, 5.0), 2: tracked(2, 11.6, nearer_speeds, 5.0)}
+    tracks = {1: tracked(1, 12.0, match_speeds, 5.0), 2: tracked(2, nearer_d, nearer_speeds, 5.0)}
     lead = radard.get_lead(5.0, True, tracks, model_lead(13.52, v=match_speeds[-1]), 5.0, model_in(LaneChangeState.off),
                            SimpleNamespace(increasedStoppedDistance=0.0), SimpleNamespace(lead_detection_probability=0.35))
-    out[flag] = (lead['radarTrackId'], lead['vLeadK'], lead['aLeadK'])
+    out[flag] = (lead['radarTrackId'], lead['aLeadK'], lead['aLeadTau'])
   assert out[True] == out[False] and out[True][0] == 1
 
 
