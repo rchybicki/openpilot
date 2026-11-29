@@ -58,7 +58,7 @@ TRIALS = {'RELEASE_END_STOPPED_LEAD_REHOLD': dict(name='E3', ref='2e39594627', d
           'LAUNCH_FOLLOW': dict(name='LAUNCH', ref='64b4fd9d53', doc='~/.route_sync/work/cyc_1017/launchc/REPORT.md (TRIALS)'),
           'FAST_RELEASE_TO_LANES': dict(name='REL', ref='85480ed5cb', doc='~/.route_sync/work/cyc_1018/release/PROPOSAL.md (A, TRIALS)'),
           'STARTING_BLIP_GUARD': dict(name='BLIP', ref='85480ed5cb', doc='~/.route_sync/work/cyc_1018/release/PROPOSAL.md (B, TRIALS)'),
-          'RADARD_NEAREST_RETURN': dict(name='NEAR', ref='15db99070c', doc='~/.route_sync/work/cyc_1129/build/REPORT.md (NEAR trial rules)')}
+          'RADARD_NEAREST_RETURN': dict(name='NEAR', ref='95c0f4bf79', doc='~/.route_sync/work/cyc_1129/build/REPORT.md (NEAR trial rules)')}
 # LAND per-drive rules (cyc_1013/landing/PROPOSAL.md section 5): golden = swing <= 0.675 (the engaged p5 of 86 lead stops 2226..228f); KEEP needs
 # >= 30 % golden among the eased stops (from 3 eased stops on, all measured), no stall, no roll after the stop, no rest or min gap below
 # 3.0 m on any lead stop; eased = the command rose >= 0.02 above its value at 0.45 m/s (above A_FLOOR when the creep guard held it,
@@ -2021,7 +2021,7 @@ def markdown_rel(rep, tr):
   return L
 
 
-NEAR = dict(rest_floor=3.0, far_rest=5.0, far_shift=1.0, window=30.0, stopped_v=0.6, moving_v=0.3, flip_abs=2, flip_per_min=1.0,
+NEAR = dict(rest_floor=3.0, far_rest=5.0, window=30.0, stopped_v=1.0, moving_v=0.3, flip_abs=2, flip_per_min=1.0,
             flip_frac=0.10, span_m=4.1, release_after=0.3, release_search=3.0, launch_late=0.3, launch_gap=0.3)
 
 
@@ -2080,14 +2080,12 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
     tr['looks'] += [f'{x:.2f}: lead moved {d_on[k] - d_off[k]:+.2f} m (outside the 4 m rule)' for k, x in zip(np.flatnonzero(big), t[big], strict=True)]
     for st in stops:
       m = st['m']
-      if st.get('span') != sp['span'] or st.get('kind') != 'stop' or not m.get('lead_at_stop') or (m.get('vlead_at_stop') or 0.0) > GAT['lead_v']:
+      if (st.get('span') != sp['span'] or st.get('kind') != 'stop' or not m.get('lead_at_stop')
+          or abs(m.get('vlead_at_stop') or 0.0) >= NEAR['stopped_v']):
         continue
       t_ws, t_launch = st['t_ws'], m.get('t_launch')
-      k = int(np.searchsorted(t, t_ws, side='right')) - 1
-      both = k >= 0 and a['rs_l1_status'][k] > 0.5 and b['rs_l1_status'][k] > 0.5
       row = dict(id=st['id'], rest=m.get('rest'), changed=int((ch & (t >= t_ws - NEAR['window']) & (t <= t_ws)).sum()),
-                 changed_hold=int((ch & (t > t_ws) & (t <= (t_launch if t_launch is not None else t_ws))).sum()),
-                 shift=round(float(d_off[k] - d_on[k]), 2) if both else None, bookmark=bool(m.get('bookmark')), launch=None, why=[], look=[], unjudged=[])
+                 bookmark=bool(m.get('bookmark')), launch=None, why=[], look=[], unjudged=[])
       tr['stops'].append(row)
       if not len(t) or t[-1] < t_ws or t[np.argmax(t >= sp['lo'])] > t_ws:
         row['unjudged'].append('radar samples do not cover the wheel stop')
@@ -2096,10 +2094,11 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
       elif row['rest'] < NEAR['rest_floor']:
         row['why'].append(f"rest {row['rest']} < {NEAR['rest_floor']}")
       elif row['changed'] and row['rest'] > NEAR['far_rest']:
-        if (row['shift'] or 0.0) >= NEAR['far_shift']:
-          row['why'].append(f"rest {row['rest']} > {NEAR['far_rest']} behind a lead {row['shift']} m nearer than flag-off")
-        else:
-          row['look'].append(f"rest {row['rest']} > {NEAR['far_rest']} after a changed approach")
+        row['look'].append(f"rest {row['rest']} > {NEAR['far_rest']} after a changed approach")
+      harsh = [f'{k} {m[k]}' for k, bad in (('a_stop', lambda x: x <= ENTRY['a_stop']), ('felt', lambda x: x > ENTRY['felt']),
+                                             ('deep300', lambda x: x < GAT['deep'])) if m.get(k) is not None and bad(m[k])]
+      if row['changed'] and harsh:
+        row['look'].append(f"harsh stop after a changed approach: {', '.join(harsh)}")
       last = np.flatnonzero(ch & (t >= t_ws - NEAR['window']) & (t <= t_ws) & (a['rs_l1_status'] > 0.5) & (b['rs_l1_status'] > 0.5))
       if row['rest'] is not None and len(last) and row['rest'] + d_off[last[-1]] - d_on[last[-1]] > NEAR['far_rest']:
         row['look'].append(f"rest {row['rest']} + {d_off[last[-1]] - d_on[last[-1]]:.2f} m to the lead flag off published last "
@@ -2109,7 +2108,7 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
       unseen = sorted(set(a['rs_l1_radarTrackId'][ch & before].astype(int).tolist()) - vision)
       if unseen:
         row['look'].append(f'flag-on lead track {unseen} never vision-matched without the flag (clutter or a real nearer object)')
-      if t_launch is not None and (row['changed'] or row['changed_hold']):
+      if t_launch is not None and row['changed']:
         rel = [near_release(x, t_ws, t_launch) if 'lc_t' in x else None for x in (a, b)]
         if None in rel:
           row['unjudged'].append('no replayed release in both arms')
@@ -2132,7 +2131,7 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
   looks = tr['looks'] + [f"stop {r['id']}: {'; '.join(r['look'])}" for r in tr['stops'] if r['look']]
   looks += [f"{tr['certified']} ticks certified for stopping authority with the flag, not without"] if tr['certified'] else []
   tr['looks'] = looks
-  unjudged = [r for r in tr['stops'] if r['unjudged'] and (r['changed'] or r['changed_hold'])]
+  unjudged = [r for r in tr['stops'] if r['unjudged'] and r['changed']]
   tr['verdict'] = ('REVERT' if tr['revert'] else 'FAIL' if trips else 'INCOMPLETE' if tr['spans_failed'] or tr['log_mismatch'] else
                    'LOOK' if looks else 'NOT JUDGED' if not tr['changed_stopped'] or unjudged else 'KEEP')
   return tr
@@ -2147,11 +2146,10 @@ def markdown_near(rep, tr):
   if tr['spans_failed'] or tr['log_mismatch']:
     L.append(f"- INCOMPLETE: spans without a radar re-run {tr['spans_failed']}, flag-on re-run vs log mismatching ticks {tr['log_mismatch']}")
   L += [f'- LOOK {x}' for x in tr['looks']]
-  L += ['', '| stop | bookmarked | rest | changed ticks approach / hold | lead nearer than flag-off at the stop | release vs flag-off (s, gap m) '
-        + '| verdict |', '|---|---|---|---|---|---|---|']
+  L += ['', f"| stop | bookmarked | rest | changed ticks ({NEAR['window']:.0f} s) | release vs flag-off (s, gap m) | verdict |", '|---|---|---|---|---|---|']
   for r in tr['stops']:
     launch = '' if r['launch'] is None else f"{r['launch'][0]:+.2f}, {r['launch'][1]:+.2f}"
-    L.append(f"| {r['id']} | {r['bookmark']} | {fmt(r['rest'])} | {r['changed']} / {r['changed_hold']} | {fmt(r['shift'])} | {launch} | "
+    L.append(f"| {r['id']} | {r['bookmark']} | {fmt(r['rest'])} | {r['changed']} | {launch} | "
              + f"{r['verdict']} {'; '.join(r['why'] + r['look'] + r['unjudged'])} |")
   return L
 

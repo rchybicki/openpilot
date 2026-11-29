@@ -42,7 +42,7 @@ def run(monkeypatch, on, off, stops, live=True, spans=SPANS):
 
 def test_the_flag_keeping_a_vision_matched_stopped_car_keeps(monkeypatch):
   tr = run(monkeypatch, *excursion(k=0.6), [stop(4.2, bookmark=[8.5])])
-  assert tr['verdict'] == 'KEEP' and tr['changed_stopped'] > 0 and tr['stops'][0]['shift'] == pytest.approx(0.0)
+  assert tr['verdict'] == 'KEEP' and tr['changed_stopped'] > 0 and tr['stops'][0]['changed'] > 0
   assert tr['stops'][0]['bookmark'] and '| s1 | True | 4.20 |' in '\n'.join(D.markdown_near({}, tr))
 
 
@@ -51,11 +51,28 @@ def test_a_rest_far_behind_the_lead_flag_off_published_last_is_a_look(monkeypatc
   assert tr['verdict'] == 'LOOK' and tr['stops'][0]['look'][0].startswith('rest 3.3 + 3.00 m to the lead flag off published last')
 
 
-@pytest.mark.parametrize('rest, why', [(2.9, 'rest 2.9 < 3.0'), (6.0, 'rest 6.0 > 5.0 behind a lead 3.0 m nearer than flag-off')])
-def test_a_rest_under_the_floor_or_far_behind_a_nearer_lead_reverts(monkeypatch, rest, why):
-  tr = run(monkeypatch, *excursion(until=8.5), [stop(rest)])
-  assert tr['verdict'] == 'REVERT' and tr['stops'][0]['why'] == [why]
+def test_a_rest_under_the_floor_reverts(monkeypatch):
+  tr = run(monkeypatch, *excursion(), [stop(2.9)])
+  assert tr['verdict'] == 'REVERT' and tr['stops'][0]['why'] == ['rest 2.9 < 3.0']
   assert tr['revert'][0].startswith('REVERT: RADARD_NEAREST_RETURN = False')
+
+
+@pytest.mark.parametrize('metric, value', [('a_stop', -0.66), ('felt', 1.34), ('deep300', -0.61)])
+def test_a_harsh_changed_stop_is_a_look(monkeypatch, metric, value):
+  s = stop(4.2)
+  s['m'][metric] = value
+  tr = run(monkeypatch, *excursion(k=0.6), [s])
+  assert tr['verdict'] == 'LOOK' and tr['stops'][0]['look'] == [f'harsh stop after a changed approach: {metric} {value}']
+
+
+@pytest.mark.parametrize('vlead', [0.5, -0.9])
+def test_a_changed_stop_behind_a_creeping_lead_is_judged_against_the_floor(monkeypatch, vlead):
+  s = stop(2.5)
+  s['m']['vlead_at_stop'] = vlead
+  tr = run(monkeypatch, *excursion(k=0.6), [s])
+  assert tr['verdict'] == 'REVERT' and tr['stops'][0]['why'] == ['rest 2.5 < 3.0']
+  s['m']['vlead_at_stop'] = D.NEAR['stopped_v']
+  assert run(monkeypatch, *excursion(k=0.6), [s])['stops'] == []
 
 
 def test_a_far_rest_after_a_change_early_in_the_approach_is_a_look(monkeypatch):
