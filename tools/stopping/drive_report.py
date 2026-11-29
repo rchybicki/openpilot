@@ -724,6 +724,38 @@ def _job(job):
       P = DR.planner_run(ev, DR.PLAN_BOUND_MS)
       r = {f'{b}__{c}': v for b, cols in P.items() for c, v in cols.items()}
       r['origin_ns'] = np.array(ev['origin'], dtype=np.int64)
+    elif kind == 'radar':
+      from openpilot.tools.stopping.sim import radar_replay as RR, replay as RP
+      E = RP.span_events(span['route'], span['lo'], span['hi'])
+      if E is None:
+        raise FileNotFoundError(f"no rlog / initData / carParams for {span['span']}")
+      init, cpm, by, _ = E
+      o = init.logMonoTime
+      msgs, rr = RR.radard_pass(by, o + int(span['lo'] * 1e9), o + int(span['hi'] * 1e9), cpm.carFingerprint)
+      r = {k: v for k, v in rr.items() if k in ('ns', 'v_ego') or k.startswith(('rs_l1_', 'rs_l2_', 'log_l1_', 'log_l2_'))}
+      r['origin_ns'] = np.array(o, dtype=np.int64)
+      ev = DR.planner_events(span['route'], span['lo'], span['hi'])
+      b = DR.PLAN_BOUND_MS[0]
+      Q = DR.planner_run(ev, (b,))[b]
+      ev['by']['radarState'] = (ev['by']['radarState'][0], [msgs.get(ns, e) for ns, e in zip(*ev['by']['radarState'], strict=True)])
+      P = DR.planner_run(ev, (b,))[b]
+      d = DR.frames_for(span)
+      tg, ss, matched = DR.plan_targets(d['frames'], P, Q)
+      cols = (('lead_status', 'l1_status'), ('lead_v', 'l1_vLead'), ('lead_d_rel', 'l1_dRel'), ('lead_a', 'l1_aLeadK'),
+              ('lead_track_id', 'l1_radarTrackId'), ('lead_model_prob', 'l1_modelProb'), ('lead2_status', 'l2_status'), ('lead2_v', 'l2_vLead'),
+              ('lead2_d_rel', 'l2_dRel'))
+      frames, read, swapped = [], 0, 0
+      for f in d['frames']:
+        j = int(np.searchsorted(rr['ns'], f['t'] * 1e9, side='right')) - 1
+        jj = next((j - q for q in range(4) if j - q >= 0 and all(abs(rr[f'log_{c}'][j - q] - float(f['kw'][k])) < 1e-4 for k, c in cols)), -1)
+        read += jj >= 0
+        if jj >= 0 and any(rr[f'rs_{c}'][jj] != rr[f'log_{c}'][jj] for _, c in cols):
+          f = dict(f, kw=dict(f['kw'], **{k: type(f['kw'][k])(rr[f'rs_{c}'][jj]) for k, c in cols}))
+          swapped += 1
+        frames.append(f)
+      r.update({f'lc_{k}': v for k, v in DR.run(dict(d, frames=frames), (tg, ss)).items()})
+      r.update(lc_gap_log=np.array([float(f['kw']['lead_d_rel']) for f in d['frames']]), lc_plan_matched=np.array(matched),
+               lc_lead_read=np.array(read), lc_lead_swapped=np.array(swapped), lc_frames=np.array(len(frames)))
     else:
       d = DR.frames_for(span)
       plan = None
@@ -750,36 +782,8 @@ def _job(job):
 RADAR_IMPL = tuple(DR.REPO / f'tools/stopping/sim/{m}.py' for m in ('radar_replay', 'replay', 'recorded'))
 
 
-def _radar_job(job):
-  _, span, key, _ = job
-  out = _cache_dir('radar', key) / f"{span['span']}.npz"
-  if out.exists():
-    return span['span'], 'cached'
-  try:
-    from openpilot.tools.stopping.sim import radar_replay as RR, replay as RP
-    E = RP.span_events(span['route'], span['lo'], span['hi'])
-    if E is None:
-      raise FileNotFoundError(f"no rlog / initData / carParams for {span['span']}")
-    init, cpm, by, _ = E
-    o = init.logMonoTime
-    _, rr = RR.radard_pass(by, o + int(span['lo'] * 1e9), o + int(span['hi'] * 1e9), cpm.carFingerprint)
-    r = {k: v for k, v in rr.items() if k in ('ns', 'v_ego') or k.startswith(('rs_l1_', 'log_l1_'))}
-    r['origin_ns'] = np.array(o, dtype=np.int64)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.name + f'.tmp{os.getpid()}.npz')
-    np.savez_compressed(tmp, **r)
-    os.replace(tmp, out)
-    return span['span'], 'ok'
-  except Exception as exc:
-    import traceback
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.with_suffix('.err').write_text(traceback.format_exc())
-    return span['span'], f'ERROR {type(exc).__name__}: {exc}'
-
-
 def radar_key(commit, overrides):
-  code = inspect.getsource(_radar_job) + ''.join(f.read_text() for f in RADAR_IMPL)
-  return cache_key(commit, overrides) + '_' + hashlib.sha1(code.encode()).hexdigest()[:8]
+  return cache_key(commit, overrides) + '_' + hashlib.sha1(''.join(f.read_text() for f in RADAR_IMPL).encode()).hexdigest()[:8]
 
 
 def run_arm(commit, overrides, spans, log, kind='replay', ref_key=None):
@@ -790,9 +794,7 @@ def run_arm(commit, overrides, spans, log, kind='replay', ref_key=None):
   if todo:
     t0 = time.monotonic()
     with get_context('spawn').Pool(min(PROCESSES, len(todo)), initializer=_arm_init, initargs=(commit, overrides)) as pool:
-      for name, msg in pool.imap_unordered(_radar_job if kind == 'radar' else _job,
-                                           [(kind, s, key, ref_key) for s in sorted(todo, key=lambda s: s['lo'] - s['hi'])],
-                                           chunksize=1):
+      for name, msg in pool.imap_unordered(_job, [(kind, s, key, ref_key) for s in sorted(todo, key=lambda s: s['lo'] - s['hi'])], chunksize=1):
         if msg.startswith('ERROR'):
           log(f'  {kind} {cdir.name} {name}: {msg}')
     log(f'  {kind} {cdir.name}: {len(todo)} spans in {time.monotonic() - t0:.0f} s')
@@ -2019,8 +2021,8 @@ def markdown_rel(rep, tr):
   return L
 
 
-NEAR = dict(rest_floor=3.0, far_rest=5.0, far_shift=1.0, window=5.0, launch_window=3.0, stopped_v=0.6, moving_v=0.3, flip_abs=2, flip_per_min=1.0,
-            flip_frac=0.10, span_m=4.1)
+NEAR = dict(rest_floor=3.0, far_rest=5.0, far_shift=1.0, window=30.0, stopped_v=0.6, moving_v=0.3, flip_abs=2, flip_per_min=1.0,
+            flip_frac=0.10, span_m=4.1, release_after=0.3, release_search=3.0, launch_late=0.3, launch_gap=0.3)
 
 
 def near_flips(tid, status, mask):
@@ -2032,18 +2034,26 @@ def near_more_flips(on, off, minutes):
   return on > off + max(NEAR['flip_abs'], NEAR['flip_per_min'] * minutes, NEAR['flip_frac'] * off)
 
 
+def near_release(arm, t_ws, t_launch):
+  lt, wire = arm['lc_t'], arm['lc_wire']
+  k = np.flatnonzero((lt > t_ws + NEAR['release_after']) & (lt <= t_launch + NEAR['release_search']) & (wire >= 0.0))
+  return float(lt[k[0]]) if len(k) else None
+
+
 def trial_near(flag, T, base, live, fv, spans, stops, R, log):
+  from openpilot.selfdrive.controls.lib.lead_provenance import StoppingLeadAuthority
   on = run_arm(base, {flag: True}, spans, log, kind='radar')
   off = run_arm(base, {flag: False}, spans, log, kind='radar')
   tr = dict(flag=flag, name=T['name'], in_build=fv, mode='live' if live else 'counterfactual', base=base[:10], stops=[], spans_failed=[],
-            looks=[], changed=0, changed_stopped=0, minutes=0.0, appr_minutes=0.0, flips_on=0, flips_off=0, appr_flips_on=0, appr_flips_off=0, log_mismatch=0)
+            looks=[], changed=0, changed_stopped=0, certified=0, minutes=0.0, appr_minutes=0.0, flips_on=0, flips_off=0, appr_flips_on=0,
+            appr_flips_off=0, log_mismatch=0)
   for sp in spans:
     a, b = on.get(sp['span']), off.get(sp['span'])
     if not all(isinstance(x, dict) for x in (a, b)) or not np.array_equal(a['ns'], b['ns']):
       tr['spans_failed'].append(sp['span'])
       continue
     t = (a['ns'] - int(a['origin_ns'])) * 1e-9
-    eng = at(R['cc'], t, 2) > 0
+    eng = (t >= sp['lo']) & (at(R['cc'], t, 2) > 0)
     d_on, d_off = a['rs_l1_dRel'], b['rs_l1_dRel']
     ch = eng & ((a['rs_l1_radarTrackId'] != b['rs_l1_radarTrackId']) | (np.abs(d_on - d_off) > 1e-4))
     stopped = (b['rs_l1_status'] > 0.5) & (np.abs(b['rs_l1_vLead']) < NEAR['stopped_v'])
@@ -2057,26 +2067,52 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
     tr['appr_flips_on'] += near_flips(a['rs_l1_radarTrackId'], a['rs_l1_status'], appr)
     tr['appr_flips_off'] += near_flips(b['rs_l1_radarTrackId'], b['rs_l1_status'], appr)
     if live:
-      tr['log_mismatch'] += int(np.sum(eng & ((a['rs_l1_radarTrackId'] != a['log_l1_radarTrackId']) | (np.abs(d_on - a['log_l1_dRel']) > 1e-4))))
+      tr['log_mismatch'] += int(np.sum(eng & ((a['rs_l1_status'] != a['log_l1_status']) | (a['rs_l1_radarTrackId'] != a['log_l1_radarTrackId'])
+                                             | (np.abs(d_on - a['log_l1_dRel']) > 1e-4) | (np.abs(a['rs_l1_vLead'] - a['log_l1_vLead']) > 1e-4)
+                                             | (np.abs(a['rs_l2_dRel'] - a['log_l2_dRel']) > 1e-4))))
+    auth = (StoppingLeadAuthority(), StoppingLeadAuthority())
+    for k in range(len(t)):
+      cert = [x.update(v_ego=float(arm['v_ego'][k]), lead_status=bool(eng[k] and arm['rs_l1_status'][k] > 0.5),
+                       lead_d_rel=float(arm['rs_l1_dRel'][k]), lead_track_id=int(arm['rs_l1_radarTrackId'][k]),
+                       model_prob=float(arm['rs_l1_modelProb'][k])) for x, arm in zip(auth, (a, b), strict=True)]
+      tr['certified'] += bool(eng[k] and cert[0] and not cert[1])
     big = ch & (a['rs_l1_status'] > 0.5) & (b['rs_l1_status'] > 0.5) & (np.abs(d_on - d_off) > NEAR['span_m'])
     tr['looks'] += [f'{x:.2f}: lead moved {d_on[k] - d_off[k]:+.2f} m (outside the 4 m rule)' for k, x in zip(np.flatnonzero(big), t[big], strict=True)]
     for st in stops:
       m = st['m']
       if st.get('span') != sp['span'] or st.get('kind') != 'stop' or not m.get('lead_at_stop') or (m.get('vlead_at_stop') or 0.0) > GAT['lead_v']:
         continue
-      k = int(np.searchsorted(t, st['t_ws'], side='right')) - 1
+      t_ws, t_launch = st['t_ws'], m.get('t_launch')
+      k = int(np.searchsorted(t, t_ws, side='right')) - 1
       both = k >= 0 and a['rs_l1_status'][k] > 0.5 and b['rs_l1_status'][k] > 0.5
-      row = dict(id=st['id'], rest=m.get('rest'), changed=int((ch & (t >= st['t_ws'] - NEAR['window']) & (t <= st['t_ws'])).sum()),
-                 shift=round(float(d_off[k] - d_on[k]), 2) if both else None, bookmark=bool(m.get('bookmark')), why=[], look=[], verdict='PASS')
+      row = dict(id=st['id'], rest=m.get('rest'), changed=int((ch & (t >= t_ws - NEAR['window']) & (t <= t_ws)).sum()),
+                 changed_hold=int((ch & (t > t_ws) & (t <= (t_launch if t_launch is not None else t_ws))).sum()),
+                 shift=round(float(d_off[k] - d_on[k]), 2) if both else None, bookmark=bool(m.get('bookmark')), launch=None, why=[], look=[], unjudged=[])
       tr['stops'].append(row)
-      if row['rest'] is not None and row['rest'] < NEAR['rest_floor']:
+      if not len(t) or t[-1] < t_ws or t[np.argmax(t >= sp['lo'])] > t_ws:
+        row['unjudged'].append('radar samples do not cover the wheel stop')
+      if row['rest'] is None:
+        row['unjudged'].append('no rest')
+      elif row['rest'] < NEAR['rest_floor']:
         row['why'].append(f"rest {row['rest']} < {NEAR['rest_floor']}")
-      if row['changed'] and row['rest'] is not None and row['rest'] > NEAR['far_rest'] and (row['shift'] or 0.0) >= NEAR['far_shift']:
-        row['why'].append(f"rest {row['rest']} > {NEAR['far_rest']} behind a lead {row['shift']} m nearer than flag-off")
-      tl = m.get('t_launch')
-      if tl is not None and (ch & (t >= tl - NEAR['launch_window']) & (t <= tl)).any():
-        row['look'].append('launch within 3 s of a changed lead (no planner replay)')
-      row['verdict'] = ('REVERT' if live else 'FAIL') if row['why'] else 'LOOK' if row['look'] else 'NOT JUDGED' if row['rest'] is None else 'PASS'
+      elif row['changed'] and row['rest'] > NEAR['far_rest']:
+        if (row['shift'] or 0.0) >= NEAR['far_shift']:
+          row['why'].append(f"rest {row['rest']} > {NEAR['far_rest']} behind a lead {row['shift']} m nearer than flag-off")
+        else:
+          row['look'].append(f"rest {row['rest']} > {NEAR['far_rest']} after a changed approach")
+      if t_launch is not None and (row['changed'] or row['changed_hold']):
+        rel = [near_release(x, t_ws, t_launch) if 'lc_t' in x else None for x in (a, b)]
+        if None in rel:
+          row['unjudged'].append('no replayed release in both arms')
+        else:
+          dt = rel[0] - rel[1]
+          dgap = float(np.interp(rel[0], a['lc_t'], a['lc_gap_log']) - np.interp(rel[1], a['lc_t'], a['lc_gap_log']))
+          row['launch'] = (round(dt, 2), round(dgap, 2))
+          if dt > NEAR['launch_late'] or dgap > NEAR['launch_gap']:
+            row['why'].append(f'release {dt:+.2f} s, gap {dgap:+.2f} m vs flag-off')
+          elif dt > 0.0:
+            row['look'].append(f'release {dt:+.2f} s later than flag-off')
+      row['verdict'] = (('REVERT' if live else 'FAIL') if row['why'] else 'NOT JUDGED' if row['unjudged'] else 'LOOK' if row['look'] else 'PASS')
   trips = [f"stop {r['id']}: {'; '.join(r['why'])}" for r in tr['stops'] if r['why']]
   if near_more_flips(tr['flips_on'], tr['flips_off'], tr['minutes']):
     trips.append(f"identity flips {tr['flips_on']} vs flag-off {tr['flips_off']} in {tr['minutes']:.1f} engaged min")
@@ -2085,8 +2121,11 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
   tr['trips'] = trips
   tr['revert'] = [f"REVERT: {flag} = False ({'; '.join(trips)})"] if live and trips else []
   looks = tr['looks'] + [f"stop {r['id']}: {'; '.join(r['look'])}" for r in tr['stops'] if r['look']]
+  looks += [f"{tr['certified']} ticks certified for stopping authority with the flag, not without"] if tr['certified'] else []
+  tr['looks'] = looks
+  unjudged = [r for r in tr['stops'] if r['unjudged'] and (r['changed'] or r['changed_hold'])]
   tr['verdict'] = ('REVERT' if tr['revert'] else 'FAIL' if trips else 'INCOMPLETE' if tr['spans_failed'] or tr['log_mismatch'] else
-                   'LOOK' if looks else 'NOT JUDGED' if not tr['changed_stopped'] else 'KEEP')
+                   'LOOK' if looks else 'NOT JUDGED' if not tr['changed_stopped'] or unjudged else 'KEEP')
   return tr
 
 
@@ -2094,13 +2133,17 @@ def markdown_near(rep, tr):
   mode = 'LIVE in this build' if tr['mode'] == 'live' else f"no NEAR drive yet (counterfactual: {tr['base']} flag on vs off)"
   L = [f"- {mode}: {tr['verdict']}" + (f" -- {tr['revert'][0]}" if tr['revert'] else '') +
        f"; changed engaged lead ticks {tr['changed']} (stopped lead {tr['changed_stopped']}), identity flips {tr['flips_on']} vs flag-off " +
-       f"{tr['flips_off']} in {tr['minutes']:.1f} engaged min, stopped-lead approach flips {tr['appr_flips_on']} vs {tr['appr_flips_off']}"]
+       f"{tr['flips_off']} in {tr['minutes']:.1f} engaged min, stopped-lead approach flips {tr['appr_flips_on']} vs {tr['appr_flips_off']}, " +
+       f"certified with the flag only {tr['certified']} ticks"]
   if tr['spans_failed'] or tr['log_mismatch']:
     L.append(f"- INCOMPLETE: spans without a radar re-run {tr['spans_failed']}, flag-on re-run vs log mismatching ticks {tr['log_mismatch']}")
   L += [f'- LOOK {x}' for x in tr['looks']]
-  L += ['', '| stop | bookmarked | rest | changed ticks (5 s) | lead nearer than flag-off at the stop | verdict |', '|---|---|---|---|---|---|']
-  L += [f"| {r['id']} | {r['bookmark']} | {fmt(r['rest'])} | {r['changed']} | {fmt(r['shift'])} | {r['verdict']} {'; '.join(r['why'] + r['look'])} |"
-        for r in tr['stops']]
+  L += ['', '| stop | bookmarked | rest | changed ticks approach / hold | lead nearer than flag-off at the stop | release vs flag-off (s, gap m) '
+        + '| verdict |', '|---|---|---|---|---|---|---|']
+  for r in tr['stops']:
+    launch = '' if r['launch'] is None else f"{r['launch'][0]:+.2f}, {r['launch'][1]:+.2f}"
+    L.append(f"| {r['id']} | {r['bookmark']} | {fmt(r['rest'])} | {r['changed']} / {r['changed_hold']} | {fmt(r['shift'])} | {launch} | "
+             + f"{r['verdict']} {'; '.join(r['why'] + r['look'] + r['unjudged'])} |")
   return L
 
 
