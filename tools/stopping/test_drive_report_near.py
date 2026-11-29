@@ -85,13 +85,13 @@ def test_a_changed_approach_whose_stop_is_left_out_is_not_judged(monkeypatch, ch
   assert tr['verdict'] == 'NOT JUDGED' and tr['stops'][0]['unjudged'] == [f'left out: {reason}'] and tr['stops'][0]['changed'] > 0
 
 
-def test_a_changed_driver_rescued_approach_is_not_judged(monkeypatch):
+def test_a_changed_driver_rescued_approach_is_a_look(monkeypatch):
   v = np.interp(LC_T, [0.0, 6.5, 8.0, 10.0, 12.0], [6.0, 4.1, 0.0, 0.0, 1.2])
   rescued = dict(cs=np.column_stack([LC_T, v, np.zeros((len(LC_T), 3)), LC_T >= 7.1]), cc=np.column_stack([LC_T, 0 * LC_T, LC_T < 7.1]),
                  lp=np.column_stack([T, 0 * T]))
   assert D.engaged_stops(rescued) == [] and len(D.engaged_stops(rescued, interrupted=True)) == 1
   tr = run(monkeypatch, *excursion(k=0.6), [], r=rescued)
-  assert tr['verdict'] == 'NOT JUDGED' and tr['stops'][0]['unjudged'] == ['left out: driver-rescued approach']
+  assert tr['verdict'] == 'LOOK' and tr['stops'][0]['look'] == ['left out: driver-rescued approach']
 
 
 def test_a_far_rest_after_a_change_early_in_the_approach_is_a_look(monkeypatch):

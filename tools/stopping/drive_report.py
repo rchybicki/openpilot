@@ -58,7 +58,7 @@ TRIALS = {'RELEASE_END_STOPPED_LEAD_REHOLD': dict(name='E3', ref='2e39594627', d
           'LAUNCH_FOLLOW': dict(name='LAUNCH', ref='64b4fd9d53', doc='~/.route_sync/work/cyc_1017/launchc/REPORT.md (TRIALS)'),
           'FAST_RELEASE_TO_LANES': dict(name='REL', ref='85480ed5cb', doc='~/.route_sync/work/cyc_1018/release/PROPOSAL.md (A, TRIALS)'),
           'STARTING_BLIP_GUARD': dict(name='BLIP', ref='85480ed5cb', doc='~/.route_sync/work/cyc_1018/release/PROPOSAL.md (B, TRIALS)'),
-          'RADARD_NEAREST_RETURN': dict(name='NEAR', ref='b2d0b9c113', doc='~/.route_sync/work/cyc_1129/build/REPORT.md (NEAR trial rules)')}
+          'RADARD_NEAREST_RETURN': dict(name='NEAR', ref='41c134920c', doc='~/.route_sync/work/cyc_1129/build/REPORT.md (NEAR trial rules)')}
 # LAND per-drive rules (cyc_1013/landing/PROPOSAL.md section 5): golden = swing <= 0.675 (the engaged p5 of 86 lead stops 2226..228f); KEEP needs
 # >= 30 % golden among the eased stops (from 3 eased stops on, all measured), no stall, no roll after the stop, no rest or min gap below
 # 3.0 m on any lead stop; eased = the command rose >= 0.02 above its value at 0.45 m/s (above A_FLOOR when the creep guard held it,
@@ -2082,7 +2082,7 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
       tr['certified'] += bool(eng[k] and cert[0] and not cert[1])
     big = ch & (a['rs_l1_status'] > 0.5) & (b['rs_l1_status'] > 0.5) & (np.abs(d_on - d_off) > NEAR['span_m'])
     tr['looks'] += [f'{x:.2f}: lead moved {d_on[k] - d_off[k]:+.2f} m (outside the 4 m rule)' for k, x in zip(np.flatnonzero(big), t[big], strict=True)]
-    left_out = [(f"{s['t_ws']:.2f}", s['t_ws'], None, 'driver-rescued approach') for s in engaged_stops(R, interrupted=True)
+    left_out = [(f"{s['t_ws']:.2f}", s['t_ws'], None, 'driver-rescued approach', 'look') for s in engaged_stops(R, interrupted=True)
                 if sp['lo'] <= s['t_ws'] <= sp['hi']]
     for st in stops:
       m = st['m']
@@ -2091,7 +2091,7 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
       reason = ('not a wheel stop' if st.get('kind') != 'stop' else 'no lead at the wheel stop' if not m.get('lead_at_stop') else
                 f"lead {m.get('vlead_at_stop'):+.2f} m/s at the wheel stop" if abs(m.get('vlead_at_stop') or 0.0) >= NEAR['stopped_v'] else None)
       if reason:
-        left_out.append((st['id'], st['t_ws'], m.get('rest'), reason))
+        left_out.append((st['id'], st['t_ws'], m.get('rest'), reason, 'unjudged'))
         continue
       t_ws, t_launch = st['t_ws'], m.get('t_launch')
       row = dict(id=st['id'], rest=m.get('rest'), changed=int((ch & (t >= t_ws - NEAR['window']) & (t <= t_ws)).sum()),
@@ -2131,11 +2131,12 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
           elif dt > 0.0:
             row['look'].append(f'release {dt:+.2f} s later than flag-off')
       row['verdict'] = (('REVERT' if live else 'FAIL') if row['why'] else 'NOT JUDGED' if row['unjudged'] else 'LOOK' if row['look'] else 'PASS')
-    for sid, t_ws, rest, reason in left_out:
+    for sid, t_ws, rest, reason, kind in left_out:
       n = int((ch & (t >= t_ws - NEAR['window']) & (t <= t_ws)).sum())
       if n:
-        tr['stops'].append(dict(id=sid, rest=rest, changed=n, bookmark=False, launch=None, why=[], look=[], unjudged=[f'left out: {reason}'],
-                                verdict='NOT JUDGED'))
+        row = dict(id=sid, rest=rest, changed=n, bookmark=False, launch=None, why=[], look=[], unjudged=[], verdict='LOOK' if kind == 'look' else 'NOT JUDGED')
+        row[kind].append(f'left out: {reason}')
+        tr['stops'].append(row)
   trips = [f"stop {r['id']}: {'; '.join(r['why'])}" for r in tr['stops'] if r['why']]
   if near_more_flips(tr['flips_on'], tr['flips_off'], tr['minutes']):
     trips.append(f"identity flips {tr['flips_on']} vs flag-off {tr['flips_off']} in {tr['minutes']:.1f} engaged min")
