@@ -1,5 +1,14 @@
 # The universal stop program (opened 2026-08-23, cycle 34)
 
+## NEAR -- 2026-11-29 (PLAN 65c-65h): RADARD_NEAREST_RETURN True (car trial)
+
+- radard, leadOne only: at ego >= 4 m/s outside a lane change, a stopped vision match gives way to the nearest stopped return of the
+  same car 0.3-4.0 m nearer (lateral 0.5 m, inside the low-speed area), never a faster or less braking one (raw vRel 0.5 m/s,
+  vLeadK +0.05, aLeadK +0.25, aLeadTau by the sign of the acceleration). Fixes the 00002a0e 1731.70 slam (-3.5 after a 12.8 -> 8.9 m
+  lead jump).
+- Evidence and accepted costs: docs/stopping/worklog.md 2026-11-29. Trial: drive_report NEAR per drive; the host reads every LOOK
+  stop and re-runs each changed stop with a launch closed loop. Revert = RADARD_NEAREST_RETURN False.
+
 ## WS RELEASE -- 2026-10-18 (PLAN section 63): FAST_RELEASE_TO_LANES + STARTING_BLIP_GUARD, both flags True (car trial)
 
 - A, FAST_RELEASE_TO_LANES (review1018 Q1 / Q5 M1). Mechanism: behind a hard-braking lead the legacy planner sits on its -2.25 cap and
