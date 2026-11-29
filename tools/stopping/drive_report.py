@@ -2100,6 +2100,15 @@ def trial_near(flag, T, base, live, fv, spans, stops, R, log):
           row['why'].append(f"rest {row['rest']} > {NEAR['far_rest']} behind a lead {row['shift']} m nearer than flag-off")
         else:
           row['look'].append(f"rest {row['rest']} > {NEAR['far_rest']} after a changed approach")
+      last = np.flatnonzero(ch & (t >= t_ws - NEAR['window']) & (t <= t_ws) & (a['rs_l1_status'] > 0.5) & (b['rs_l1_status'] > 0.5))
+      if row['rest'] is not None and len(last) and row['rest'] + d_off[last[-1]] - d_on[last[-1]] > NEAR['far_rest']:
+        row['look'].append(f"rest {row['rest']} + {d_off[last[-1]] - d_on[last[-1]]:.2f} m to the lead flag off published last "
+                           + f"(> {NEAR['far_rest']}: clutter in front of a stopped car reads as its own nearer return)")
+      before = (t >= sp['lo']) & (t <= t_ws)
+      vision = set(b['rs_l1_radarTrackId'][before & (b['rs_l1_status'] > 0.5) & (b['rs_l1_modelProb'] > 0.0)].astype(int).tolist())
+      unseen = sorted(set(a['rs_l1_radarTrackId'][ch & before].astype(int).tolist()) - vision)
+      if unseen:
+        row['look'].append(f'flag-on lead track {unseen} never vision-matched without the flag (clutter or a real nearer object)')
       if t_launch is not None and (row['changed'] or row['changed_hold']):
         rel = [near_release(x, t_ws, t_launch) if 'lc_t' in x else None for x in (a, b)]
         if None in rel:
