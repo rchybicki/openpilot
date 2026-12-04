@@ -6,7 +6,7 @@ Motion after the first differing command is NOT a counterfactual prediction.
 import argparse
 import contextlib
 from functools import cache
-from multiprocessing import Pool
+import multiprocessing
 import os
 import hashlib
 import json
@@ -138,7 +138,7 @@ def main():
       for stop in route['stops']:
         jobs.append((route, stop, max(stop['rest'] - 60., previous + .1)))
         previous = stop['rest']
-    with Pool(args.workers) as pool:
+    with multiprocessing.get_context("spawn").Pool(args.workers) as pool:
       for i, result in enumerate(pool.imap_unordered(census_stop, jobs, chunksize=1)):
         print(i + 1, '/', len(jobs), result['id'], result.get('error', 'PASS'), flush=True)
   if args.natural:

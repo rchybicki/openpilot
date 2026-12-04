@@ -457,6 +457,7 @@ def main():
   args = parser.parse_args()
   if args.census:
     from concurrent.futures import ProcessPoolExecutor, as_completed
+    import multiprocessing
     from openpilot.tools.stopping.review.plant_data import census_route
     root = Path.home() / '.route_sync/data/media/0/realdata'
     routes = {}
@@ -464,7 +465,7 @@ def main():
       if 0x2031 <= int(path.parent.name.split('--')[0], 16) <= 0x2128:
         routes.setdefault(path.parent.name.rsplit('--', 1)[0], []).append(path)
     rows = []
-    with ProcessPoolExecutor(max_workers=4) as pool:
+    with ProcessPoolExecutor(max_workers=4, mp_context=multiprocessing.get_context("spawn")) as pool:
       jobs = [pool.submit(census_route, sorted(paths, key=lambda p: int(p.parent.name.rsplit('--', 1)[1])))
               for paths in routes.values()]
       for job in as_completed(jobs):

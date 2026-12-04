@@ -10,6 +10,7 @@ reconstruct the experimental free-road boost gates from selfdrive/controls/lib/l
 from __future__ import annotations
 
 import json
+import multiprocessing
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -173,7 +174,7 @@ def main():
   for r in routes:
     segs += sorted(ROOT.glob(f"{r}--*"), key=lambda p: int(p.name.rsplit("--", 1)[1]))
   results = []
-  with ProcessPoolExecutor(8) as ex:
+  with ProcessPoolExecutor(max_workers=8, mp_context=multiprocessing.get_context("spawn")) as ex:
     for seg, samples in ex.map(segment_samples, segs):
       route = seg.rsplit("--", 1)[0]
       for L in find_launches(samples):
