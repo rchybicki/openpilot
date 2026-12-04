@@ -523,7 +523,7 @@ def parse_args() -> argparse.Namespace:
   parser = argparse.ArgumentParser(
     description=(
       "Refresh newly discovered route log files from comma/commawifi over SSH. "
-      + "After successful downloads (or with --prune-only), retention automatically prunes ordinary cached logs "
+      + "After every successful refresh — even with zero downloads — (or with --prune-only), retention automatically prunes ordinary cached logs "
       + "exceeding --keep-days or --max-cache-gib (separate --max-protected-gib budget for active locks/partials). "
       + "Analysis readers do not hold .refresh.lock; finish cache reads before refreshing or pruning."
     )

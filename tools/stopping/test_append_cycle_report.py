@@ -32,6 +32,13 @@ def test_append_worklog_block_preserves_concurrent_writers(tmp_path: Path) -> No
     assert b in text
 
 
+def test_append_worklog_block_handles_multibyte_utf8_tail(tmp_path: Path) -> None:
+  worklog = tmp_path / "worklog.md"
+  worklog.write_text("Café\n", encoding="utf-8")
+  append_worklog_block(worklog, "## Next\n")
+  assert worklog.read_text(encoding="utf-8") == "Café\n\n## Next\n"
+
+
 def test_summarize_benchmark_reports_profile_selector_variant(tmp_path: Path) -> None:
   benchmark_json = tmp_path / "benchmark.json"
   benchmark_json.write_text(json.dumps({

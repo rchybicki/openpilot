@@ -9,7 +9,7 @@ from pathlib import Path
 
 def append_worklog_block(worklog: Path, block: str) -> None:
   worklog.parent.mkdir(parents=True, exist_ok=True)
-  with worklog.open("a+", encoding="utf-8") as fh:
+  with worklog.open("a+b") as fh:
     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
     try:
       fh.seek(0, os.SEEK_END)
@@ -18,10 +18,10 @@ def append_worklog_block(worklog: Path, block: str) -> None:
         prefix = ""
       else:
         fh.seek(max(0, size - 2))
-        tail = fh.read()
-        prefix = "" if tail.endswith("\n\n") else ("\n" if tail.endswith("\n") else "\n\n")
+        tail = fh.read(2)
+        prefix = "" if tail.endswith(b"\n\n") else ("\n" if tail.endswith(b"\n") else "\n\n")
         fh.seek(0, os.SEEK_END)
-      fh.write(prefix + block)
+      fh.write((prefix + block).encode("utf-8"))
       fh.flush()
     finally:
       fcntl.flock(fh.fileno(), fcntl.LOCK_UN)

@@ -49,7 +49,7 @@ PYTHON_PARAM_METHODS = frozenset({
 
 PARAM_VAR_RE = re.compile(r"^params(?:_memory|_cache|_default|_tracking)?$")
 
-CPP_COMMENT_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/")
+CPP_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
 CPP_PARAM_DECL_RE = re.compile(
   r"\b(?:std::unique_ptr<\s*Params\s*>|std::shared_ptr<\s*Params\s*>|Params)\s*[&*]?\s*([A-Za-z_][A-Za-z0-9_]*)\b"
 )
@@ -151,7 +151,7 @@ def _is_params_receiver(node: ast.AST, assigned_names: set[str], module_has_para
   if isinstance(node, ast.Name):
     return node.id in assigned_names or (module_has_params and bool(PARAM_VAR_RE.match(node.id)))
   if isinstance(node, ast.Attribute):
-    return node.attr in assigned_names or (module_has_params and bool(PARAM_VAR_RE.match(node.attr)))
+    return node.attr in assigned_names or bool(PARAM_VAR_RE.match(node.attr))
   return False
 
 
@@ -199,7 +199,13 @@ def _scan_python_params_source(source: str, filename: str, registered: set[str])
 
 
 def _strip_cpp_comments(text: str) -> str:
-  return CPP_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+  def _repl(match: re.Match[str]) -> str:
+    tok = match.group(0)
+    if tok.startswith('"'):
+      return tok
+    return "\n" * tok.count("\n")
+
+  return CPP_TOKEN_RE.sub(_repl, text)
 
 
 def _scan_cpp_params_source(text: str, rel: str, registered: set[str]) -> tuple[int, list[str]]:
@@ -296,11 +302,22 @@ def _scan_multiprocessing_source(source: str, filename: str) -> list[str]:
   tree = ast.parse(source, filename=filename)
 
   valid_ctx_vars: set[str] = set()
+  invalid_ctx_vars: set[str] = set()
   for node in ast.walk(tree):
-    if isinstance(node, ast.Assign) and _is_valid_get_context_call(node.value):
+    if isinstance(node, ast.Assign):
+      is_valid = _is_valid_get_context_call(node.value)
       for target in node.targets:
         if isinstance(target, ast.Name):
-          valid_ctx_vars.add(target.id)
+          if is_valid:
+            valid_ctx_vars.add(target.id)
+          else:
+            invalid_ctx_vars.add(target.id)
+    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+      if node.value is not None and _is_valid_get_context_call(node.value):
+        valid_ctx_vars.add(node.target.id)
+      else:
+        invalid_ctx_vars.add(node.target.id)
+  valid_ctx_vars -= invalid_ctx_vars
 
   for node in ast.walk(tree):
     if not isinstance(node, ast.Call):
@@ -424,13 +441,13 @@ def test_tracked_onnx_models_are_real_binaries() -> None:
     assert path.stat().st_size > 1024, f"ONNX model unexpectedly small ({path.stat().st_size} B): {rel}"
 
   ls_proc = subprocess.run(
-    ["git", "-C", str(REPO_ROOT), "ls-files", "--", "selfdrive", "frogpilot"],
+    ["git", "-C", str(REPO_ROOT), "ls-files", "-z", "--", "selfdrive", "frogpilot"],
     capture_output=True,
     text=True,
     check=False,
   )
   assert ls_proc.returncode == 0, f"git ls-files failed: {ls_proc.stderr.strip()}"
-  tracked_onnx = sorted(p for p in ls_proc.stdout.splitlines() if p.endswith(".onnx"))
+  tracked_onnx = sorted(p for p in ls_proc.stdout.split("\0") if p and p.endswith(".onnx"))
   assert tracked_onnx, "expected at least one tracked .onnx model under selfdrive/ or frogpilot/"
 
   for rel in tracked_onnx:
@@ -486,18 +503,22 @@ def test_agents_md_has_no_stale_params_cc_or_precommit_refs() -> None:
 
 def test_rule_scanner_edge_cases() -> None:
   registered = {"IsOnroad"}
-  # Python Params: catches get_tuning_level, ignores plain dict named params in non-Params module.
+  # Python Params: catches get_tuning_level and attribute .params without local import; ignores plain dict named params.
   _, errs = _scan_python_params_source("from openpilot.common.params import Params\nParams().get_tuning_level('BadKey')\n", "a.py", registered)
+  assert len(errs) == 1
+  _, errs = _scan_python_params_source("def g(self):\n  return self.frogpilot_planner.params.get('BadAttrKey')\n", "a2.py", registered)
   assert len(errs) == 1
   _, errs = _scan_python_params_source("def f(params: dict):\n  return params.get('not_a_param')\n", "b.py", registered)
   assert errs == []
 
-  # C++ Params: catches local `Params p; p.putBool(...)`, ignores commented-out calls.
-  _, errs = _scan_cpp_params_source('void f() { Params p; p.putBool("BadKey", true); // p.putBool("Ignored", true);\n }\n', "c.cc", registered)
+  # C++ Params: catches local `Params p; p.putBool(...)`, ignores comments, preserves // inside strings.
+  cpp_sample = 'void f() { Params p; const char* u = "https://x"; p.putBool("BadKey", true); // p.putBool("Ignored", true);\n }\n'
+  _, errs = _scan_cpp_params_source(cpp_sample, "c.cc", registered)
   assert len(errs) == 1 and "BadKey" in errs[0]
 
-  # Multiprocessing: rejects mp_context=None, bare get_context(), arbitrary darwin guard, bare Process; allows sys.platform=='darwin'.
+  # Multiprocessing: rejects mp_context=None, reassigned ctx=None, bare get_context(), arbitrary darwin guard, bare Process.
   assert _scan_multiprocessing_source("ProcessPoolExecutor(mp_context=None)\n", "m1.py")
+  assert _scan_multiprocessing_source("ctx = multiprocessing.get_context('spawn')\nctx = None\nProcessPoolExecutor(mp_context=ctx)\n", "m1b.py")
   assert _scan_multiprocessing_source("multiprocessing.get_context()\n", "m2.py")
   assert _scan_multiprocessing_source("multiprocessing.get_context('spawn' if mode == 'darwin' else 'fork')\n", "m3.py")
   assert _scan_multiprocessing_source("multiprocessing.Process(target=fn)\n", "m4.py")
