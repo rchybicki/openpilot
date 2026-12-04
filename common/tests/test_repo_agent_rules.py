@@ -49,7 +49,7 @@ PYTHON_PARAM_METHODS = frozenset({
 
 PARAM_VAR_RE = re.compile(r"^params(?:_memory|_cache|_default|_tracking)?$")
 
-CPP_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+CPP_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/')
 CPP_PARAM_DECL_RE = re.compile(
   r"\b(?:std::unique_ptr<\s*Params\s*>|std::shared_ptr<\s*Params\s*>|Params)\s*[&*]?\s*([A-Za-z_][A-Za-z0-9_]*)\b"
 )
@@ -201,7 +201,7 @@ def _scan_python_params_source(source: str, filename: str, registered: set[str])
 def _strip_cpp_comments(text: str) -> str:
   def _repl(match: re.Match[str]) -> str:
     tok = match.group(0)
-    if tok.startswith('"'):
+    if tok.startswith(('"', "'")):
       return tok
     return "\n" * tok.count("\n")
 
@@ -295,46 +295,74 @@ def _is_valid_get_context_call(node: ast.AST) -> bool:
   return _is_valid_context_method_arg(arg)
 
 
+def _iter_scope_nodes(scope: ast.AST) -> list[ast.AST]:
+  nodes: list[ast.AST] = []
+  stack = list(ast.iter_child_nodes(scope))
+  while stack:
+    cur = stack.pop()
+    nodes.append(cur)
+    if not isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+      stack.extend(ast.iter_child_nodes(cur))
+  return nodes
+
+
+def _collect_scope_valid_ctx_vars(scope: ast.AST) -> set[str]:
+  valid_vars: set[str] = set()
+  invalid_vars: set[str] = set()
+  for node in _iter_scope_nodes(scope):
+    if isinstance(node, ast.Assign):
+      is_valid = _is_valid_get_context_call(node.value)
+      for target in node.targets:
+        if isinstance(target, ast.Name):
+          (valid_vars if is_valid else invalid_vars).add(target.id)
+    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+      is_valid = node.value is not None and _is_valid_get_context_call(node.value)
+      (valid_vars if is_valid else invalid_vars).add(node.target.id)
+  return valid_vars - invalid_vars
+
+
 def _scan_multiprocessing_source(source: str, filename: str) -> list[str]:
   violations: list[str] = []
   if "OBJC_DISABLE_INITIALIZE_FORK_SAFETY" in source:
     violations.append(f"{filename}: forbids OBJC_DISABLE_INITIALIZE_FORK_SAFETY")
   tree = ast.parse(source, filename=filename)
 
-  valid_ctx_vars: set[str] = set()
-  invalid_ctx_vars: set[str] = set()
+  scopes: list[ast.AST] = [tree]
   for node in ast.walk(tree):
-    if isinstance(node, ast.Assign):
-      is_valid = _is_valid_get_context_call(node.value)
-      for target in node.targets:
-        if isinstance(target, ast.Name):
-          if is_valid:
-            valid_ctx_vars.add(target.id)
-          else:
-            invalid_ctx_vars.add(target.id)
-    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-      if node.value is not None and _is_valid_get_context_call(node.value):
-        valid_ctx_vars.add(node.target.id)
-      else:
-        invalid_ctx_vars.add(node.target.id)
-  valid_ctx_vars -= invalid_ctx_vars
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+      scopes.append(node)
 
-  for node in ast.walk(tree):
-    if not isinstance(node, ast.Call):
-      continue
-    func_name = ast.unparse(node.func)
-    if func_name.endswith(("get_context", "set_start_method")):
-      arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "method"), None)
-      if not _is_valid_context_method_arg(arg):
-        violations.append(f"{filename}:{node.lineno}: {func_name}(...) must specify explicit 'spawn' (or sys.platform=='darwin' guard)")
-    elif func_name.endswith("ProcessPoolExecutor"):
-      mp_kw = next((kw.value for kw in node.keywords if kw.arg == "mp_context"), None)
-      if mp_kw is None:
-        violations.append(f"{filename}:{node.lineno}: ProcessPoolExecutor must pass explicit mp_context=multiprocessing.get_context('spawn')")
-      elif not (_is_valid_get_context_call(mp_kw) or (isinstance(mp_kw, ast.Name) and mp_kw.id in valid_ctx_vars)):
-        violations.append(f"{filename}:{node.lineno}: ProcessPoolExecutor mp_context must be an explicit non-fork get_context(...)")
-    elif func_name in ("Pool", "multiprocessing.Pool", "mp.Pool", "Process", "multiprocessing.Process", "mp.Process"):
-      violations.append(f"{filename}:{node.lineno}: use multiprocessing.get_context('spawn').{func_name.split('.')[-1]}(...) instead of bare {func_name}(...)")
+  module_valid = _collect_scope_valid_ctx_vars(tree)
+  for scope in scopes:
+    local_valid = module_valid if scope is tree else (_collect_scope_valid_ctx_vars(scope) | module_valid)
+    # Remove any name assigned to a non-context value in the local scope.
+    if scope is not tree:
+      for node in _iter_scope_nodes(scope):
+        if isinstance(node, ast.Assign) and not _is_valid_get_context_call(node.value):
+          for target in node.targets:
+            if isinstance(target, ast.Name):
+              local_valid.discard(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+          if not (node.value is not None and _is_valid_get_context_call(node.value)):
+            local_valid.discard(node.target.id)
+
+    for node in _iter_scope_nodes(scope):
+      if not isinstance(node, ast.Call):
+        continue
+      func_name = ast.unparse(node.func)
+      if func_name.endswith(("get_context", "set_start_method")):
+        arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "method"), None)
+        if not _is_valid_context_method_arg(arg):
+          violations.append(f"{filename}:{node.lineno}: {func_name}(...) must specify explicit 'spawn' (or sys.platform=='darwin' guard)")
+      elif func_name.endswith("ProcessPoolExecutor"):
+        mp_kw = next((kw.value for kw in node.keywords if kw.arg == "mp_context"), None)
+        if mp_kw is None:
+          violations.append(f"{filename}:{node.lineno}: ProcessPoolExecutor must pass explicit mp_context=multiprocessing.get_context('spawn')")
+        elif not (_is_valid_get_context_call(mp_kw) or (isinstance(mp_kw, ast.Name) and mp_kw.id in local_valid)):
+          violations.append(f"{filename}:{node.lineno}: ProcessPoolExecutor mp_context must be an explicit non-fork get_context(...)")
+      elif func_name in ("Pool", "multiprocessing.Pool", "mp.Pool", "Process", "multiprocessing.Process", "mp.Process"):
+        kind = func_name.split(".")[-1]
+        violations.append(f"{filename}:{node.lineno}: use multiprocessing.get_context('spawn').{kind}(...) instead of bare {func_name}(...)")
   return violations
 
 
@@ -511,14 +539,17 @@ def test_rule_scanner_edge_cases() -> None:
   _, errs = _scan_python_params_source("def f(params: dict):\n  return params.get('not_a_param')\n", "b.py", registered)
   assert errs == []
 
-  # C++ Params: catches local `Params p; p.putBool(...)`, ignores comments, preserves // inside strings.
-  cpp_sample = 'void f() { Params p; const char* u = "https://x"; p.putBool("BadKey", true); // p.putBool("Ignored", true);\n }\n'
+  # C++ Params: catches local `Params p; p.putBool(...)`, ignores comments, preserves // inside strings and '"' char literals.
+  cpp_sample = 'void f() { Params p; const char q = \'"\'; const char* u = "https://x"; p.putBool("BadKey", true); // p.putBool("Ignored", true);\n }\n'
   _, errs = _scan_cpp_params_source(cpp_sample, "c.cc", registered)
   assert len(errs) == 1 and "BadKey" in errs[0]
 
-  # Multiprocessing: rejects mp_context=None, reassigned ctx=None, bare get_context(), arbitrary darwin guard, bare Process.
+  # Multiprocessing: rejects mp_context=None, reassigned ctx=None, bare get_context(), arbitrary darwin guard, bare Process;
+  # isolates ctx assignments per function scope.
   assert _scan_multiprocessing_source("ProcessPoolExecutor(mp_context=None)\n", "m1.py")
   assert _scan_multiprocessing_source("ctx = multiprocessing.get_context('spawn')\nctx = None\nProcessPoolExecutor(mp_context=ctx)\n", "m1b.py")
+  scoped_ok = "def other():\n  ctx = None\ndef run():\n  ctx = multiprocessing.get_context('spawn')\n  ProcessPoolExecutor(mp_context=ctx)\n"
+  assert not _scan_multiprocessing_source(scoped_ok, "m1c.py")
   assert _scan_multiprocessing_source("multiprocessing.get_context()\n", "m2.py")
   assert _scan_multiprocessing_source("multiprocessing.get_context('spawn' if mode == 'darwin' else 'fork')\n", "m3.py")
   assert _scan_multiprocessing_source("multiprocessing.Process(target=fn)\n", "m4.py")
