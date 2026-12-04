@@ -14,7 +14,7 @@ Scripts in this folder support route-driven lateral review for the Hyundai Santa
   - `opendbc_repo/opendbc/car/hyundai/interface.py`
   - `opendbc_repo/opendbc/car/torque_data/params.toml`
 - Process source of truth:
-  - `docs/route_refresh_process.md`
+  - `tools/route_sync/refresh_routes.py` (`tools/route_sync/common.py`)
   - `tools/lateral/README.md`
   - `docs/lateral_tuning_status.md`
   - `docs/lateral_tuning_worklog.md`

@@ -12,8 +12,7 @@ FrogPilot force-pushes its public branches.
 - Use this for a full FrogPilot Testing refresh.
 - Use `skills/git-commit-cleanup` first when the current branch has many local
   commits that need to be grouped or squashed.
-- Use `skills/frogpilot-model-import` instead of cherry-picking when the only
-  change is a model asset import.
+- For a single model asset import, copy materialized ONNX files from an upstream worktree instead of cherry-picking.
 
 ## Ground Rules
 
@@ -149,8 +148,7 @@ git diff --check HEAD~1..HEAD
 
 Resolve conflicts in favor of the current Testing architecture, then reapply only
 the local behavior that still matters. For model assets, do not blindly
-cherry-pick old binaries. Use `skills/frogpilot-model-import` if the target
-Testing branch needs a model import.
+cherry-pick old binaries; copy materialized ONNX files from an upstream worktree.
 
 ## Phase 6: Verify the Refreshed Branch
 

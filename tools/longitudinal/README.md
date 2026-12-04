@@ -7,7 +7,7 @@ Scripts in this folder support the Santa Fe longitudinal improvement loop after 
 - Current project scope is one car only: `HYUNDAI_SANTA_FE_HEV_2022`.
 - Status / direction lives in `docs/longitudinal_tuning_status.md`.
 - Evidence / chronology lives in `docs/longitudinal_tuning_worklog.md`.
-- Shared route intake contract lives in `docs/route_refresh_process.md`.
+- Shared route intake lives in `tools/route_sync/refresh_routes.py` (`tools/route_sync/common.py`).
 - Runtime source of truth is:
   - `selfdrive/controls/lib/longcontrol.py`
   - `selfdrive/controls/lib/longitudinal_planner.py`

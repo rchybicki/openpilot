@@ -328,3 +328,47 @@ def test_claude_md_symlinks_to_agents_md() -> None:
   assert agents_md.is_file(), "AGENTS.md must exist"
   assert claude_md.is_symlink(), "CLAUDE.md must be a symlink to AGENTS.md"
   assert claude_md.readlink() == pathlib.Path("AGENTS.md"), f"CLAUDE.md points to {claude_md.readlink()}, expected AGENTS.md"
+
+
+DEAD_BOILERPLATE_FILES = (
+  ".claude/commands/rmb.md",
+  ".claude/commands/umb.md",
+  "memory-bank/activeContext.md",
+  "memory-bank/decisionLog.md",
+  "memory-bank/productContext.md",
+  "memory-bank/progress.md",
+  "memory-bank/systemPatterns.md",
+)
+
+REPO_PATH_TOKEN_RE = re.compile(
+  r"`((?:selfdrive|common|system|frogpilot|tools|docs|skills|scripts|cereal|panda|memory-bank)/[A-Za-z0-9_./-]+)`"
+)
+
+
+def test_no_dead_2024_memory_bank_boilerplate() -> None:
+  present = [rel for rel in DEAD_BOILERPLATE_FILES if (REPO_ROOT / rel).exists()]
+  assert not present, f"Dead 2024 memory-bank boilerplate reintroduced: {present}"
+
+
+def test_agent_docs_have_no_dead_repo_paths() -> None:
+  doc_paths = [REPO_ROOT / "AGENTS.md", *sorted((REPO_ROOT / "skills").glob("*/SKILL.md"))]
+  missing: list[str] = []
+  for doc in doc_paths:
+    if not doc.is_file():
+      continue
+    text = doc.read_text(encoding="utf-8")
+    rel_doc = doc.relative_to(REPO_ROOT)
+    for match in REPO_PATH_TOKEN_RE.finditer(text):
+      candidate = match.group(1).rstrip("/")
+      if "*" in candidate or "<" in candidate:
+        continue
+      if not (REPO_ROOT / candidate).exists() and not (doc.parent / candidate).exists():
+        missing.append(f"{rel_doc}: referenced path {candidate!r} does not exist")
+
+  assert not missing, "Stale repo paths in agent docs:\n" + "\n".join(missing)
+
+
+def test_agents_md_has_no_stale_params_cc_or_precommit_refs() -> None:
+  text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+  assert "common/params.cc" not in text, "AGENTS.md must reference common/params_keys.h, not common/params.cc"
+  assert "pre-commit run" not in text, "AGENTS.md must not reference removed pre-commit runner"

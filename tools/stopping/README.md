@@ -1,8 +1,7 @@
 # Stopping Workflow Tooling
 
-Scripts supporting the stopping-stack workflow on the 2022 Hyundai Santa Fe HEV. This README
-documents the toolset **as deployed** after the June 2026 redesign (legacy forest controller
-active, V2 dark — see `docs/stopping/architecture.md`).
+Scripts supporting the stopping-stack workflow on the 2022 Hyundai Santa Fe HEV.
+Current runtime state: `SERVICE_MODE = "LIVE"` (`StopContext` + `StoppingService` own the wire; see `selfdrive/controls/lib/stopping_flags.py` and `docs/stopping/README.md`).
 
 ## Standard simulator runner (2026-10-05)
 
@@ -92,8 +91,8 @@ Run it right after each route sync (idempotent; copied logs only, no device acce
 - Documentation home: `docs/stopping/` (architecture, parameters, eval methodology, on-vehicle
   protocols, redesign rationale). Evidence log: `docs/stopping/worklog.md`; history:
   `docs/stopping/archive/worklog_2026H1.md`.
-- Route intake contract: `docs/route_refresh_process.md` (shared route cache under
-  `~/.route_sync/`).
+- Route intake contract: `tools/route_sync/common.py` and `tools/route_sync/refresh_routes.py`
+  (shared route cache under `~/.route_sync/`).
 - Promotion rule: **the sim develops, the measurement promotes.** Offline replay verdicts never
   promote a tuning change by themselves; paired measured statistics (with MDE stated) do.
   One named parameter per tuning commit, report in the commit message.
@@ -133,10 +132,8 @@ python tools/stopping/run_stopping_cycle.py --host comma --newest-first --max-do
   `--run-similarity-gate`. Legacy model-gate stages remain runnable until the cleanup commit.
 - The shadow-analysis stage is version-aware (dispatches on the `stopping_shadow` debug-dict
   `version`; `--skip-shadow-analysis` available for v2-era routes).
-- Worklog: the cycle still passes the LEGACY path (`docs/stopping_behavior_worklog.md`, now a
-  stub) until its scheduled cleanup-commit `DEFAULT_WORKLOG` flip. Prefer passing
-  `--worklog docs/stopping/worklog.md` explicitly. The standalone `append_*_report.py` scripts
-  already default to `docs/stopping/worklog.md`.
+- Worklog: `run_stopping_cycle.py` and the standalone `append_*_report.py` scripts all default to
+  `docs/stopping/worklog.md`.
 
 ## Script catalog
 

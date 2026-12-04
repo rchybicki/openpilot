@@ -20,7 +20,7 @@ from openpilot.tools.stopping.analyze_stopping_behavior import read_events
 from openpilot.selfdrive.controls.lib import longitudinal_planner as lp
 from openpilot.selfdrive.controls.lib import longcontrol as lc
 
-ROOT = Path.home() / ".route_sync/data/media/0/realdata"  # shared route cache, see docs/route_refresh_process.md
+ROOT = Path.home() / ".route_sync/data/media/0/realdata"  # shared route cache (see tools/route_sync/common.py)
 
 
 class Lead:

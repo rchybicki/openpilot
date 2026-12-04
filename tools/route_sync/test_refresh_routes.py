@@ -794,3 +794,34 @@ def test_stale_legacy_listing_does_not_override_state_mtime(tmp_path, monkeypatc
   hd = RemoteFile(remote.replace(CANONICAL_REMOTE_ROOT, "/data/media/0/realdata_HD"), 3, 1, "route--0", "route")
   state = {"files": {remote: {"mtime": now - 60}}}
   assert plan_retention(tmp_path, state, [], 30, 100, listed=[hd])["excluded_routes"] == []
+
+
+def test_plan_retention_excludes_expired_protection_marker_bytes_from_ordinary_budget(tmp_path, monkeypatch):
+  remote = _cached_qlog(tmp_path, "route--0", 100)
+  seg = tmp_path / CANONICAL_REMOTE_ROOT.lstrip("/") / "route--0"
+  partial = seg / "qlog.partial.tmp"
+  partial.write_bytes(b"p" * 50)
+  lock = seg / "qlog.lock"
+  lock.write_bytes(b"l" * 10)
+  now = max(partial.stat().st_ctime, lock.stat().st_ctime) + 25 * 3600
+  monkeypatch.setattr("openpilot.tools.route_sync.refresh_routes.time.time", lambda: now)
+
+  plan = plan_retention(tmp_path, {"files": {remote: {"mtime": now - 60}}}, [], 30, 10)
+  assert plan["expired_protection_routes"] == ["route"]
+  assert plan["protected_routes"] == []
+  assert plan["protected_bytes"] == 0
+  # Ordinary projected bytes count only completed log (3 B), never the expired partial/lock markers (60 B).
+  assert plan["projected_bytes"] == 3
+  assert plan["ordinary_bytes"] == 3
+  assert plan["ordinary_over_budget_bytes"] == 0
+  assert plan["prune_bytes"] == 60
+  assert {Path(f["path"]).name for f in plan["files"]} == {"qlog.partial.tmp", "qlog.lock"}
+
+
+def test_plan_retention_rejects_unresolved_symlink_parent_root(tmp_path):
+  real_root = tmp_path / "real_root"
+  real_root.mkdir()
+  link_root = tmp_path / "link_root"
+  link_root.symlink_to(real_root)
+  with pytest.raises(ValueError, match="Refusing retention through a symlink"):
+    plan_retention(link_root, {"files": {}}, [], 30, 100)

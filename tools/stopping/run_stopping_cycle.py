@@ -25,9 +25,7 @@ DEFAULT_SETTINGS_DIR = Path.home() / ".comma" / "stopping_behavior" / "settings"
 DEFAULT_ANALYSIS_ROOT = Path.home() / ".comma" / "stopping_behavior" / "analysis"
 DEFAULT_MODEL_DIR = Path.home() / ".comma" / "stopping_behavior" / "models"
 DEFAULT_EVENT_STORE = Path.home() / ".comma" / "stopping_behavior" / "event_store"
-# Spec F19: the legacy worklog stays the append target until the commit-13 docs flip
-# (DEFAULT_WORKLOG -> docs/stopping/, a scheduled WP6 line-item in the cleanup commit).
-DEFAULT_WORKLOG = Path("docs/stopping_behavior_worklog.md")
+DEFAULT_WORKLOG = Path("docs/stopping/worklog.md")
 ROUTE_REFRESH_SCRIPT = REPO_ROOT / "tools" / "route_sync" / "refresh_routes.py"
 REEXEC_ENV_VAR = "STOPPING_CYCLE_REEXEC_READY"
 RC_INSUFFICIENT_INPUTS = 2

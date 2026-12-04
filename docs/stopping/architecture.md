@@ -292,7 +292,7 @@ commit (after the V2 flip + ≥ 2 weeks of good drives) deletes:
   (rlog-download machinery already lifted into `build_event_store.py`), plus their test files
 - Tests: `test_stopping_controller.py` (fixtures already extracted to `stop_scenarios.py`),
   `test_stopping_shadow.py`, shadow-payload assertions in `test_longcontrol_fast_release.py`
-- Docs: `docs/stopping_behavior_status.md` (superseded banner applied), the legacy worklog stub
+- Docs: superseded `stopping_behavior_status.md` (deleted), legacy worklog stub (retired)
 - Longcontrol/guard: `ARBITER_LEGACY_DROPOUT_HOLDS` path (promoting the consolidated holds),
   `USE_STOPPING_V2` constant + legacy slew branch, `release_lock_active` plumbing + guard branch
 - Cycle line-items: `run_stopping_cycle.py` `DEFAULT_WORKLOG` flip to `docs/stopping/worklog.md`
