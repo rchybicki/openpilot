@@ -6,6 +6,7 @@ description: Clean up the active fork branch (!my-fp-new) into one commit per fe
 # Git Commit Cleanup
 
 ## Non-Obvious Rules
+- Preflight: require a clean tree (`git status --porcelain`), confirm local `HEAD` matches `refs/remotes/origin/!my-fp-new`, and record that verified `<old-tip-sha>` for `--force-with-lease`.
 - Always create and push a backup branch (`backup/!my-fp-new_MM-DD_HH-MM_<reason>`) before rewriting; quote branch names containing `!` in zsh.
 - Group by **feature**, never by file or time (owner rejected file-level partitioning on 2026-09-06). Split shared files (`longcontrol.py`, `card.py`, `params_keys.h`, `AGENTS.md`) so each feature commit carries only its own lines.
 - Keep only the newest model commit overall; map reverts to the same feature as what they revert (net zero).

@@ -4,7 +4,7 @@
 - Scope: OpenPilot/FrogPilot longitudinal tuning for `HYUNDAI_SANTA_FE_HEV_2022` only
 - Worklog (commands, artifacts, decisions): `docs/longitudinal_tuning_worklog.md`
 - Tooling workflow: `tools/longitudinal/README.md`
-- Shared route refresh contract: `docs/route_refresh_process.md`
+- Shared route refresh tooling: `tools/route_sync/refresh_routes.py` (`tools/route_sync/common.py`)
 
 ## Problem Statement
 

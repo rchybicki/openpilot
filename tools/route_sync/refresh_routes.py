@@ -520,7 +520,14 @@ def apply_retention(plan: dict[str, Any], download_root: Path, host_state: dict[
 
 
 def parse_args() -> argparse.Namespace:
-  parser = argparse.ArgumentParser(description="Refresh newly discovered route log files from comma/commawifi over SSH")
+  parser = argparse.ArgumentParser(
+    description=(
+      "Refresh newly discovered route log files from comma/commawifi over SSH. "
+      + "After successful downloads (or with --prune-only), retention automatically prunes ordinary cached logs "
+      + "exceeding --keep-days or --max-cache-gib (separate --max-protected-gib budget for active locks/partials). "
+      + "Analysis readers do not hold .refresh.lock; finish cache reads before refreshing or pruning."
+    )
+  )
   parser.add_argument(
     "--host",
     default=DEFAULT_HOST,

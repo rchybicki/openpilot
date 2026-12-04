@@ -3,7 +3,7 @@
 - Updated: 2026-04-18
 - Scope: torque-controller lateral tracking for `HYUNDAI_SANTA_FE_HEV_2022` only
 - Worklog: `docs/lateral_tuning_worklog.md`
-- Shared route refresh contract: `docs/route_refresh_process.md`
+- Shared route refresh tooling: `tools/route_sync/refresh_routes.py` (`tools/route_sync/common.py`)
 - Tooling workflow: `tools/lateral/README.md`
 
 ## Problem Statement

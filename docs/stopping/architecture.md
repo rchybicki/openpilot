@@ -295,8 +295,7 @@ commit (after the V2 flip + ≥ 2 weeks of good drives) deletes:
 - Docs: superseded `stopping_behavior_status.md` (deleted), legacy worklog stub (retired)
 - Longcontrol/guard: `ARBITER_LEGACY_DROPOUT_HOLDS` path (promoting the consolidated holds),
   `USE_STOPPING_V2` constant + legacy slew branch, `release_lock_active` plumbing + guard branch
-- Cycle line-items: `run_stopping_cycle.py` `DEFAULT_WORKLOG` flip to `docs/stopping/worklog.md`
-  + model-gate stage removal; `check_harsh_stops.py` argparse threshold flags
+- Cycle line-items: `run_stopping_cycle.py` model-gate stage removal (`DEFAULT_WORKLOG` flip to `docs/stopping/worklog.md` done); `check_harsh_stops.py` argparse threshold flags
 
 ## 6. Phase 2 (declared successor, post-soak)
 

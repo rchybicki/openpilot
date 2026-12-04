@@ -5,13 +5,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# New doc home (FINAL_SPEC commit 5b); run_stopping_cycle keeps passing the legacy
-# worklog path explicitly until its cleanup-commit DEFAULT_WORKLOG flip.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+  sys.path.insert(0, str(REPO_ROOT))
+
+from openpilot.tools.stopping.worklog_io import append_worklog_block
+
 DEFAULT_WORKLOG = Path("docs/stopping/worklog.md")
 STOP_SETTING_KEYS = [
   "AdvancedLongitudinalTune",
@@ -237,15 +242,7 @@ def main() -> int:
     print(block)
     return 0
 
-  if worklog.exists():
-    current = worklog.read_text()
-    prefix = "" if current.endswith("\n\n") else ("\n" if current.endswith("\n") else "\n\n")
-  else:
-    current = ""
-    prefix = ""
-
-  worklog.parent.mkdir(parents=True, exist_ok=True)
-  worklog.write_text(current + prefix + block)
+  append_worklog_block(worklog, block)
   print(f"[append] updated worklog: {worklog}")
   return 0
 

@@ -9,6 +9,27 @@ if str(REPO_ROOT) not in sys.path:
   sys.path.insert(0, str(REPO_ROOT))
 
 from openpilot.tools.stopping.append_cycle_report import summarize_benchmark  # noqa: E402
+from openpilot.tools.stopping.worklog_io import append_worklog_block
+
+
+def _append_worker(args: tuple[str, str]) -> None:
+  worklog_path, block = args
+  append_worklog_block(Path(worklog_path), block)
+
+
+def test_append_worklog_block_preserves_concurrent_writers(tmp_path: Path) -> None:
+  import multiprocessing
+  from concurrent.futures import ProcessPoolExecutor
+
+  worklog = tmp_path / "worklog.md"
+  worklog.write_text("# Worklog\n")
+  blocks = [f"## Entry {i}\n- payload={i}\n" for i in range(6)]
+  with ProcessPoolExecutor(max_workers=4, mp_context=multiprocessing.get_context("spawn")) as pool:
+    list(pool.map(_append_worker, [(str(worklog), b) for b in blocks]))
+
+  text = worklog.read_text(encoding="utf-8")
+  for b in blocks:
+    assert b in text
 
 
 def test_summarize_benchmark_reports_profile_selector_variant(tmp_path: Path) -> None:
