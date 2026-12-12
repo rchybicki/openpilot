@@ -67,6 +67,7 @@ import enum
 import math
 from collections import deque
 
+from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib import stopping_flags
 from dataclasses import dataclass, field
 
@@ -501,6 +502,7 @@ class ServiceParams:
   PLANNER_MIN_FALLBACK: float = -3.5
   NATURAL_ARRIVAL_GRACE_S: float = 0.50  # preserve the rolling arrival briefly after wheel-stop latch,
                                         # then build the secure hold before a slow roll needs fast arrest
+  J_REHOLD: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -718,6 +720,7 @@ class StoppingService:
     self._attr_prev_live = False
     self.phase = Phase.INACTIVE
     self._last_cmd = 0.0
+    self._rehold_cmd: float | None = None
     self._t = 0.0
     self._v = 0.0
     self._d_rest_eff: float | None = None
@@ -1146,6 +1149,23 @@ class StoppingService:
       # the latch: there the target is still deeper than the wire, so neither clause fires.
       self._relief_catchup = False
     return cmd
+
+  def rehold_accel(self, command: float, *, owned_last: bool, signals: StopSignals | None, dt: float,
+                   wheels_stopped: bool, hold_requested: bool) -> float:
+    if not owned_last or self.ev.rehold_gap is None or self.phase not in (Phase.HOLD, Phase.RELEASE):
+      self._rehold_cmd = None
+      return command
+
+    stopped = wheels_stopped and self.ev.stopped_secure and abs(self._v) <= self.p.MON_V_MIN
+    can_deepen = stopped and hold_requested and signals is not None and signals.lead_confirmed_stopped
+    rate = -self.p.J_REHOLD if can_deepen else 0.0
+    if self.phase == Phase.RELEASE:
+      rate = stopping_flags.J_UP_FAST
+    margin = max(0.0, stopping_flags.J_UP_FAST - self.p.J_GO) * DT_MDL
+    floor = max(self.p.A_HOLD_SECURE, command - margin)
+    previous = self._rehold_cmd
+    self._rehold_cmd = command if previous is None else _clip(previous + rate * dt, floor, command)
+    return self._rehold_cmd
 
   def reseed_takeover(self, wire_accel: float | None, planner_min_limit: float) -> None:
     """Stage-2 LIVE takeover re-anchor (plan §6 stage 2: 'jerk-consistent takeover from live wire').

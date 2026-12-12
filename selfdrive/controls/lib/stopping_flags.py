@@ -274,6 +274,7 @@ SANTA_FE_TRIM_HANDOFF = True
 # re-hold refuses the planner go while the lead stays latch-stopped and does not measurably creep away (Doppler > 0.15 m/s AND
 # 0.3 m of fresh growth); a lead that creeps away is handed back as before. Revert = False.
 RELEASE_END_STOPPED_LEAD_REHOLD = True
+SECURE_REHOLD = True
 
 # Cycle 2026-10-10 C2 (syn_launch +1.2 s). HOLD -> RELEASE needed the planner go (a_target > 0.2, a 0.3-0.38 s pulse) in the SAME
 # frame as the lead pull (lv - v > 0.5); a pulse that ends just before the pull is lost until the next pulse. True: a planner go seen

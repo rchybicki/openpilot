@@ -1661,6 +1661,10 @@ class LongControl:
         cloudlog.exception("stopping_service %s failed; ownership latched off for this drive (legacy chain keeps the wire)", service_mode)
       if service_own_band and service_result is not None and service_result.active:
         output_accel = float(service_result.accel)  # the service owns the wire this frame
+        if stopping_flags.SECURE_REHOLD:
+          output_accel = self._service_shadow_svc.rehold_accel(
+            output_accel, owned_last=service_owned_last, signals=self._service_signals, dt=DT_CTRL,
+            wheels_stopped=getattr(CS, "vEgoRaw", None) == 0.0, hold_requested=service_should_stop and not force_coast)
         self._service_live_owning = True
         if self.long_control_state == LongCtrlState.pid and pid_integrator_enabled(self.pid):
           # stage-3 LIVE pid-state ownership (only LIVE offers pid-state own_band): keep the frozen

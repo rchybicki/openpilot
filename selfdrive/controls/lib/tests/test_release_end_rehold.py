@@ -7,6 +7,7 @@ lead. With the flag the RELEASE end re-holds instead: LongControl stays `stoppin
 refused until the lead leaves the stopped window or creeps away measurably. Once per wheel stop."""
 import pytest
 
+from opendbc.car.hyundai.tests.test_can_bounds_fork import SCC12_ADDR, get_signal, make_controller, run_frame
 from openpilot.selfdrive.controls.lib import stopping_flags
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState
 from openpilot.selfdrive.controls.lib.stop_context import StopContext
@@ -274,3 +275,115 @@ def test_4904_doppler_flicker_keeps_stopping_through_every_release():
   assert all(r[1] == LongCtrlState.stopping for r in go), "a legacy `starting` frame escaped after a flicker"
   assert all(r[2] != Phase.INACTIVE for r in go)
   assert max(r[3] for r in go) <= 0.0
+
+
+def rehold_sends(monkeypatch, enabled, parity, *, depart=None, speed=0.0, raw=lambda i: 0.0, coast=None, cancel=True, lead_accel=None):
+  monkeypatch.setattr(stopping_flags, "SECURE_REHOLD", enabled)
+  sender, cp = make_controller()
+  sender.frame = parity
+  lc = LongControl(cp)
+  toggles = DummyFrogPilotToggles()
+  toggles.vEgoStopping, toggles.vEgoStarting, toggles.startAccel = cp.vEgoStopping, cp.vEgoStarting, cp.startAccel
+  toggles.human_acceleration = True
+  sends = {}
+  growth = 0.0
+  for i in range(-190, 340):
+    cs = DummyCarState(v_ego=0.0, a_ego=0.0, standstill=True)
+    cs.vEgoRaw, cs.gasPressed, cs.canValid, cs.canTimeout = raw(i), False, True, False
+    force = coast is not None and coast[0] <= i < coast[1]
+    go = i >= 0 and not force and (i < 60 or not cancel or (depart is not None and i >= depart))
+    lead_v = speed if depart is not None and i >= depart else 0.0
+    if lead_v and lead_accel is not None:
+      lead_v = min(speed, lead_accel * max(0.0, (i // 5 * 5 - depart) * DT))
+    if i % 5 == 0:
+      gap = 4.3 if i < -100 else round(5.1 + growth, 1)
+    growth += lead_v * DT
+    target = GO if go else 0.0 if force else -0.15
+    state = lc.long_control_state
+    cmd = lc.update(True, cs, target, not go, -1.0 if go else 0.3, LIMITS, toggles, lead_status=True,
+                    lead_v=lead_v, lead_d_rel=gap, lead_track_id=7 if i < -100 else 8, lead_a=lead_accel if 0 < lead_v < speed else 0.0,
+                    force_coast=force, experimental_mode=True, a_target_trajectory=target, model_should_stop=not go and not force, request_time=1000 + i * DT)
+    lc.observe_accel_request(cmd, 1000 + i * DT, authorized=True)
+    assert not lc._service_live_disabled
+    _, msgs = run_frame(sender, dict(accel=float(cmd), state=state, v_ego=0.0, a_ego=0.0, long_active=True))
+    if SCC12_ADDR in msgs:
+      data = msgs[SCC12_ADDR]
+      accel = get_signal("SCC12", "aReqValue", data)
+      assert accel == get_signal("SCC12", "aReqRaw", data)
+      sends[i] = (round(accel, 3), get_signal("SCC12", "StopReq", data), lc._service_shadow_svc.phase)
+  return sends
+
+
+@pytest.mark.parametrize("parity", [0, 1])
+def test_secure_rehold_restores_braking_after_the_same_release(monkeypatch, parity):
+  base, trial = [rehold_sends(monkeypatch, enabled, parity) for enabled in (False, True)]
+  assert all(trial[i][1:] == row[1:] and trial[i][0] <= row[0] for i, row in base.items())
+  assert all(trial[i] == row for i, row in base.items() if row[2] != Phase.HOLD or row[0] > P.A_HOLD)
+  assert all(a <= 0.0 and stop for i, (a, stop, _) in trial.items() if i >= 0)
+  assert max(row[0] - trial[i][0] for i, row in base.items()) <= 0.041
+  depths = [next(i for i, row in arm.items() if i >= 58 and row[0] <= P.A_HOLD_SECURE) for arm in (base, trial)]
+  assert 6 <= depths[0] - depths[1] <= 8
+  assert min(row[0] for i, row in trial.items() if i >= 0) == P.A_HOLD_SECURE
+
+
+@pytest.mark.parametrize("parity", [0, 1])
+@pytest.mark.parametrize("speed", [0.2, 0.4, 0.8])
+def test_secure_rehold_preserves_the_next_launch(monkeypatch, parity, speed):
+  base, trial = [rehold_sends(monkeypatch, enabled, parity, depart=155, speed=speed) for enabled in (False, True)]
+  assert any(trial[i][0] < row[0] for i, row in base.items() if 132 <= i < 155)
+  launch = [next(i for i, row in arm.items() if row[0] > 0.0 and not row[1]) for arm in (base, trial)]
+  assert launch[1] == launch[0]
+  assert all(trial[i] == row for i, row in base.items() if i >= 162)
+  for i, row in base.items():
+    assert trial[i][1:] == row[1:]
+    assert trial[i][0] <= row[0]
+    if row[0] > 0.0:
+      assert row[0] == trial[i][0]
+
+
+@pytest.mark.parametrize("raw", [0.01, float("nan"), None])
+def test_secure_rehold_requires_zero_raw_speed(monkeypatch, raw):
+  assert rehold_sends(monkeypatch, True, 0, raw=lambda i: raw) == rehold_sends(monkeypatch, False, 0, raw=lambda i: raw)
+
+
+def test_secure_rehold_keeps_the_brake_when_wheel_speed_flickers(monkeypatch):
+  base, sends = [rehold_sends(monkeypatch, enabled, 0, raw=lambda i: 0.01 if 147 <= i < 158 else 0.0) for enabled in (False, True)]
+  assert sends[146][0] < base[146][0]
+  assert all(sends[i][0] == min(sends[146][0], base[i][0]) for i in range(148, 158, 2))
+  assert sends[160][0] < base[160][0]
+  assert all(sends[i][0] <= sends[i - 2][0] for i in range(60, 180, 2))
+
+
+@pytest.mark.parametrize("parity", [0, 1])
+def test_secure_rehold_does_not_inherit_force_coast_braking(monkeypatch, parity):
+  base, trial = [rehold_sends(monkeypatch, enabled, parity, depart=50, speed=0.4, coast=(60, 90), lead_accel=1.0) for enabled in (False, True)]
+  assert all(trial[i][1:] == row[1:] for i, row in base.items())
+  clear = next(i for i, row in base.items() if i >= 90 and not row[1])
+  assert any(i > clear and row[0] > 0.0 for i, row in base.items())
+  assert all(trial[i] == row for i, row in base.items() if i >= clear)
+
+
+@pytest.mark.parametrize("parity", [0, 1])
+def test_secure_rehold_keeps_the_release_profile_with_a_continuous_go_request(monkeypatch, parity):
+  base, trial = [rehold_sends(monkeypatch, enabled, parity, depart=70, speed=1.0, cancel=False, lead_accel=2.0) for enabled in (False, True)]
+  assert any(i > 70 and row[1] and row[0] < -0.10 for i, row in base.items())
+  assert any(i > 90 and not row[1] and row[0] > 0.0 for i, row in base.items())
+  assert trial == base
+
+
+def test_secure_rehold_restarts_from_the_service_command_after_a_handoff():
+  s = drift_then_go()
+  assert run_to_release_end(s) == Phase.RAMP_TO_HOLD
+  s.run(0.8, -0.15, True)
+
+  def step(owned_last):
+    result, signals = s.step(-0.15, True)
+    assert result.phase == Phase.HOLD
+    return s.svc.rehold_accel(result.accel, owned_last=owned_last, signals=signals, dt=DT, wheels_stopped=True, hold_requested=True)
+
+  for _ in range(12):
+    command = step(True)
+  assert command < s.cmd
+  assert step(False) == s.cmd
+  assert step(True) == s.cmd
+  assert step(True) < s.cmd
