@@ -779,6 +779,7 @@ class StoppingService:
     # DELIVERED_LANDING episode state (re-armed with the terminal descent)
     self._land_up = 0.0                 # how much shallower than the FLAT_LANDING level the landing command is (>= 0)
     self._land_failsafe = False         # latched: re-deepen to today's landing, never ease again this episode
+    self._land_stalled = False
     self._land_lane = False             # a lane bound under the eased command on the previous frame: the ease holds
     self._land_today = 0.0              # this frame's landing command without the ease (today's landing)
     self._land_gap_ref: float | None = None   # gap at the descent capture, for the nearer-target test
@@ -1698,6 +1699,7 @@ class StoppingService:
               or signals.track_age_s < self._land_age_prev or nearer or (stall and not stopping_flags.LANDING_BACKOFF) or not _finite(a_ego)
               or self._mon_triggered or self._fast_deepen or signals.dropout_active or fcw):
             self._land_failsafe = True
+          self._land_stalled = self._land_stalled or (stall and stopping_flags.LANDING_BACKOFF)
           self._land_age_prev = signals.track_age_s
           self._land_today = a_phase
           wire = self._land_cmds[-1] if self._land_cmds else self._last_cmd
@@ -1867,6 +1869,8 @@ class StoppingService:
       # command and today's landing takes the wire through the min() and holds the ease where it is (no self-made re-grab)
       self._land_failsafe = self._land_failsafe or target < self._land_today - 1e-9
       self._land_lane = safety_binding
+    elif self._land_stalled and safety_binding and target < self._land_today - 1e-9:
+      self._land_failsafe = True
     if safety_binding and self._late_seed_hold:
       # a safety lane deepened past the corridor: the corridor is SPENT (never lift a
       # safety-deepened wire back toward the seed)

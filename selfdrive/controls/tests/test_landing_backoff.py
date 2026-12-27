@@ -36,17 +36,23 @@ def flags(monkeypatch):
 class Landing:
   def __init__(self, gap=5., v=.44):
     self.svc = StoppingService()
-    self.svc._last_cmd, self.svc._floor_v_peak = -.5, .6
-    self.v, self.gap, self.age = v, gap, 10.
+    self.approach(v)
+    self.gap, self.age = gap, 10.
 
-  def frame(self, a_ego, *, v=None, gap=None, age=None, a_coast=0., latch=True, dropout=False, dts=10., a_target=None, fcw=False):
+  def approach(self, v):
+    self.svc._last_cmd, self.svc._floor_v_peak = -.5, .6
+    self.v = v
+
+  def frame(self, a_ego, *, v=None, gap=None, age=None, a_coast=0., latch=True, dropout=False, dts=10., a_target=None, fcw=False, lead_a=0.,
+            engaged=True):
     self.v = self.v - .0005 if v is None else v
     self.age += DT
     signals = replace(make_signals(d_gap=self.gap if gap is None else gap, a_coast=a_coast, latch=latch, dropout=dropout,
                                    gap_source='decay' if dropout else None), track_age_s=self.age if age is None else age)
-    result = self.svc.update(engaged=True, v_ego=self.v, a_ego=a_ego, a_target=a_target, should_stop=True, dts_planner=dts, planner_min_limit=-3.5,
+    result = self.svc.update(engaged=engaged, v_ego=self.v, a_ego=a_ego, a_target=a_target, should_stop=True, dts_planner=dts, planner_min_limit=-3.5,
                              signals=signals, lead_status=not dropout, lead_v=0., wire_accel=self.svc._last_cmd, dt=DT,
-                             a_target_trajectory=a_target, prev_wire=self.svc._last_cmd, fcw=fcw)
+                             a_target_trajectory=a_target, prev_wire=self.svc._last_cmd, fcw=fcw, lead_a=lead_a)
+    self.debug = result.debug
     return self.svc._land_up, result.accel
 
   def frames(self, n, a_ego, **inputs):
@@ -115,6 +121,7 @@ def _internal(attribute):
   return apply
 
 
+SAFETY_LANE = dict(a_target=-1., lead_a=-.4)
 THIN_GAP = StoppingService().p.D_REST_MIN + StoppingService().p.NORM_GAP_MARGIN_M
 LATCHES = {
   'nearer_radar_gap': lambda landing: dict(gap=landing.gap - .6),
@@ -128,13 +135,17 @@ LATCHES = {
   'dropout': lambda landing: dict(dropout=True),
   'fcw': lambda landing: dict(fcw=True),
   'missing_acceleration': lambda landing: dict(a_ego=math.nan),
-  'deeper_safety_lane': lambda landing: dict(a_target=-1.),
+  'deeper_safety_lane': lambda landing: SAFETY_LANE,
 }
 LANDING_STATES = {'easing': (1, BRAKING), 'stalled': (3, STALLED), 'settled': (3, SETTLED), 'backed_off': (60, STALLED)}
-NEEDS_AN_ACTIVE_EASE = ('deeper_safety_lane', 'backed_off')
 
 
-@pytest.mark.parametrize('hazard, before', [(h, b) for h in LATCHES for b in LANDING_STATES if (h, b) != NEEDS_AN_ACTIVE_EASE])
+def lane_binds_below_the_flat_landing(debug):
+  return debug['safety_binding'] and not debug['attr_live'] and debug['a_plan'] < stopping_flags.A_FLOOR
+
+
+@pytest.mark.parametrize('before', list(LANDING_STATES))
+@pytest.mark.parametrize('hazard', list(LATCHES))
 def test_every_hazard_still_latches_for_good(hazard, before):
   landing = Landing(gap=THIN_GAP + .1 if hazard == 'thin_gap' else 5.)
   landing.frames(12, BRAKING)
@@ -143,10 +154,96 @@ def test_every_hazard_still_latches_for_good(hazard, before):
   assert not landing.svc._land_failsafe
   landing.frame(**{'a_ego': a_ego, **LATCHES[hazard](landing)})
   assert landing.svc._land_failsafe
+  assert hazard != 'deeper_safety_lane' or lane_binds_below_the_flat_landing(landing.debug)
   landing.svc._mon_triggered = landing.svc._fast_deepen = False
   ups = [landing.svc._land_up] + [up for up, _ in landing.frames(60, BRAKING)]
   assert landing.svc._land_failsafe
   assert all(b == pytest.approx(max(a - BACKOFF_STEP, 0.)) for a, b in zip(ups, ups[1:], strict=False))
+
+
+def with_and_without_the_flag(monkeypatch, drive):
+  out = []
+  for on in (True, False):
+    monkeypatch.setattr(stopping_flags, 'LANDING_BACKOFF', on)
+    landing = Landing()
+    out.append((landing, drive(landing)))
+  return out
+
+
+@pytest.mark.parametrize('pulse', [1, 5, 20])
+@pytest.mark.parametrize('eased, stalled, ease_left', [(5, 12, 0.), (5, 30, 0.), (8, 15, BACKOFF_STEP), (8, 16, 0.)])
+def test_a_safety_lane_after_the_back_off_ends_the_ease_for_this_stop(monkeypatch, eased, stalled, ease_left, pulse):
+  def drive(landing):
+    rows = landing.frames(eased, BRAKING) + landing.frames(stalled, STALLED)
+    assert rows[-1][0] == pytest.approx(ease_left, abs=1e-12)
+    for _ in range(pulse):
+      rows.append(landing.frame(STALLED, **SAFETY_LANE))
+      assert lane_binds_below_the_flat_landing(landing.debug) and rows[-1][0] == 0.
+    return rows + landing.frames(60, BRAKING)
+
+  (landing, on), (_, off) = with_and_without_the_flag(monkeypatch, drive)
+  assert landing.svc._land_failsafe
+  assert [command for _, command in on] == [command for _, command in off]
+  assert on[-1] == (0., pytest.approx(stopping_flags.A_FLOOR))
+  assert min(command for _, command in on) < stopping_flags.A_FLOOR - .01
+
+
+def test_a_safety_lane_above_the_descent_speed_still_ends_the_ease(monkeypatch):
+  def drive(landing):
+    rows = landing.frames(5, BRAKING) + landing.frames(12, STALLED)
+    for _ in range(5):
+      rows.append(landing.frame(STALLED, v=landing.svc.p.V_DESCENT_START + .02, **SAFETY_LANE))
+      assert lane_binds_below_the_flat_landing(landing.debug)
+    landing.v = .44
+    return rows + landing.frames(60, BRAKING)
+
+  (landing, on), (_, off) = with_and_without_the_flag(monkeypatch, drive)
+  assert landing.svc._land_failsafe and [command for _, command in on] == [command for _, command in off]
+
+
+def test_a_lane_lighter_than_the_flat_landing_leaves_the_stall_recovery():
+  landing = Landing()
+  landing.frames(5, BRAKING)
+  landing.frames(12, STALLED)
+  for _ in range(5):
+    landing.frame(STALLED, v=landing.svc.p.V_DESCENT_START + .02, a_target=-.3, lead_a=-.4)
+    assert landing.debug['safety_binding'] and landing.debug['a_plan'] == pytest.approx(-.3)
+  landing.v = .44
+  rows = landing.frames(40, BRAKING)
+  assert rows[-1][0] > .1 and not landing.svc._land_failsafe
+
+
+def test_a_safety_lane_before_the_first_ease_does_not_latch(monkeypatch):
+  def drive(landing):
+    rows = landing.frames(5, SETTLED, **SAFETY_LANE)
+    assert lane_binds_below_the_flat_landing(landing.debug) and not landing.svc._land_failsafe
+    return rows + landing.frames(40, SETTLED) + landing.frames(12, BRAKING)
+
+  (landing, on), (_, off) = with_and_without_the_flag(monkeypatch, drive)
+  assert on == off and on[-1][0] > 0. and not landing.svc._land_failsafe
+
+
+def disengage(landing):
+  landing.frame(BRAKING, engaged=False)
+
+
+def depart(landing):
+  landing.svc._creep_floor_armed = False
+
+
+@pytest.mark.parametrize('leave', [disengage, depart])
+def test_the_next_landing_starts_clean(leave):
+  landing = Landing()
+  landing.frames(5, BRAKING)
+  landing.frames(12, STALLED)
+  landing.frames(5, STALLED, **SAFETY_LANE)
+  leave(landing)
+  landing.approach(.44)
+  landing.frames(5, SETTLED, **SAFETY_LANE)
+  assert lane_binds_below_the_flat_landing(landing.debug) and not landing.svc._land_failsafe
+  landing.frames(40, SETTLED)
+  rows = landing.frames(12, BRAKING) + landing.frames(5, STALLED) + landing.frames(5, BRAKING)
+  assert rows[-1][0] > rows[16][0] > 0. and not landing.svc._land_failsafe
 
 
 @pytest.mark.parametrize('hazard', list(HAZARDS))
@@ -166,7 +263,8 @@ def test_never_brakes_deeper_than_the_latched_landing_on_the_same_inputs(monkeyp
     landing = Landing()
     rows = []
     for _ in range(24):
-      a_ego, inputs = rng.uniform(-.8, .1), rng.choice([{}, {}, {}, {}, {}, dict(a_target=rng.uniform(-.7, -.3))])
+      a_ego, inputs = rng.uniform(-.8, .1), rng.choice([{}, {}, {}, {}, {}, dict(a_target=rng.uniform(-.7, -.3)),
+                                                              dict(a_target=rng.uniform(-1.2, -.3), lead_a=-.4)])
       rows += landing.frames(rng.randint(3, 25), a_ego, **inputs)
     return [command for _, command in rows]
   softer = 0
@@ -205,11 +303,12 @@ def test_closed_loop_release_loss_backs_off_without_latching(loss_v):
   assert min(row['cmd'] for row in moving[first:]) == pytest.approx(stopping_flags.A_FLOOR)
 
 
-def long_control_wire(control, v, a_ego):
+def long_control_wire(control, v, a_ego, *, gap=None, a_target=-.1, lead_a=0.):
   state = DummyCarState(v_ego=v, a_ego=a_ego, brake_pressed=False, standstill=False)
   state.gasPressed, state.canValid, state.canTimeout = False, True, False
-  return float(control.update(True, state, -.1, False, -1., (-3.5, 2.), DummyFrogPilotToggles(), lead_status=True, lead_v=0.,
-                              lead_d_rel=5. + v, lead_track_id=1, lead_model_prob=1.))
+  return float(control.update(True, state, a_target, False, -1., (-3.5, 2.), DummyFrogPilotToggles(), lead_status=True, lead_v=0.,
+                              lead_d_rel=5. + v if gap is None else gap, lead_track_id=1, lead_model_prob=1., lead_a=lead_a,
+                              a_target_trajectory=a_target))
 
 
 @pytest.mark.parametrize('on', [False, True])
@@ -227,3 +326,30 @@ def test_wire_eases_again_after_a_stall_only_with_the_flag(lc, monkeypatch, on):
   guard_ease = (stopping_flags.A_FLOOR - stopping_flags.A_GUARD) / (stopping_flags.V_GUARD_EASE[1] - stopping_flags.V_GUARD_EASE[0]) * .001
   change = [b - a for a, b in zip(wires, wires[1:], strict=False)]
   assert max(change) <= EASE_STEP + guard_ease + 1e-9 and min(change) >= -BACKOFF_STEP - 1e-9
+
+
+@pytest.mark.parametrize('stalled', [10, 45])
+def test_wire_stays_at_the_flat_landing_after_a_safety_lane(lc, monkeypatch, stalled):
+  monkeypatch.setattr(stopping_flags, 'ATTRIBUTED_SAFETY', 'live')
+  svc, debug, update = lc._service_shadow_svc, {}, lc._service_shadow_svc.update
+
+  def record(**inputs):
+    result = update(**inputs)
+    debug.update(result.debug)
+    return result
+  monkeypatch.setattr(svc, 'update', record)
+  stage1.arm(lc)
+  v, gap = 1.2, 10.
+  rows = []
+  for frames, a_ego, inputs in ((190, -.4, {}), (15, -.5, {}), (stalled, -.1, {}), (5, -.1, dict(a_target=-.7, lead_a=-.4)), (40, -.5, {})):
+    for _ in range(frames):
+      v += a_ego * DT
+      gap -= v * DT
+      rows.append(long_control_wire(lc, v, a_ego, gap=gap, **inputs))
+      assert lc._service_live_owning and lc._final_floor_armed
+      if inputs:
+        assert lane_binds_below_the_flat_landing(debug) and debug['attr_reason'] == 'lead_braking'
+  recovery = rows[-40:]
+  assert min(rows) == pytest.approx(-.7) and not svc._mon_triggered
+  assert svc._land_failsafe
+  assert max(recovery) <= stopping_flags.A_FLOOR + 1e-9
