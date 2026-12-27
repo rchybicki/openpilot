@@ -1695,13 +1695,13 @@ class StoppingService:
             and -(stopping_flags.K_LAND_LEAD_TOL * max(self._land_aegos) + stopping_flags.V_LAND_LEAD_TOL) <= lead_v <= stopping_flags.V_LAND_LEAD_TOL)
           if (not (governor_law and lead and gap_live and d_gap is not None and land_stopped)
               or d_gap < self.p.D_REST_MIN + self.p.NORM_GAP_MARGIN_M or a_coast <= self.p.NORM_A_COAST_MIN
-              or signals.track_age_s < self._land_age_prev or nearer or stall or not _finite(a_ego)
+              or signals.track_age_s < self._land_age_prev or nearer or (stall and not stopping_flags.LANDING_BACKOFF) or not _finite(a_ego)
               or self._mon_triggered or self._fast_deepen or signals.dropout_active or fcw):
             self._land_failsafe = True
           self._land_age_prev = signals.track_age_s
           self._land_today = a_phase
           wire = self._land_cmds[-1] if self._land_cmds else self._last_cmd
-          if self._land_failsafe or v <= self.p.V_CREEP_HOLD_SECURE:
+          if self._land_failsafe or stall or v <= self.p.V_CREEP_HOLD_SECURE:
             # fail-safe, or the re-press: below 0.10 m/s the brake rebuilds against the creep before rest (an ease there lands after
             # the stop, and an eased command at rest lets 1st-gear creep crawl the car into the monitor's arrest)
             self._land_up = max(self._land_up - self.p.J_TERMINAL_DESCENT * dt, 0.0)

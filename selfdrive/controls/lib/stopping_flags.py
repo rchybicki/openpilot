@@ -242,6 +242,7 @@ T_LAND_LAG = 0.30
 A_LAND_STALL = -0.20
 V_LAND_STALL = 0.05
 D_LAND_NEARER = 0.25
+LANDING_BACKOFF = False
 
 # Cycle 2026-10-16 WS CAPTURE (~/.route_sync/work/cyc_1016/capture/PROPOSAL.md). On hot arrivals the DELIVERED_LANDING fail-safe latched on
 # the capture frame (54 of 146 recorded captures; 29 only because of the strict stopped-lead latch): the radar reads a stopped lead

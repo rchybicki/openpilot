@@ -118,7 +118,8 @@ def test_under_delivering_car_is_not_eased(case):
 
 
 @pytest.mark.parametrize('loss_v', [.30, .12])
-def test_release_loss_stall_guard_re_deepens(loss_v):
+def test_release_loss_stall_guard_re_deepens(monkeypatch, loss_v):
+  monkeypatch.setattr(stopping_flags, 'LANDING_BACKOFF', False)
   # KCS2 release loss: after the ease the delivered decel collapses to -0.10 (also below 0.15 m/s, where a stall becomes a creep crawl)
   svc, rows = run(loss_v=loss_v)
   k = next(i for i, r in enumerate(rows) if r['land_failsafe'])
