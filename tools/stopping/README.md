@@ -24,10 +24,10 @@ Run it right after each route sync (idempotent; copied logs only, no device acce
 
 - Default input: every local route with rlogs that is newer than the oldest reported route and not reported yet, or whose rlog count
   grew (a route pruned by the retention keeps its fuller report; `--rebuild` reports it again anyway). State:
-  `~/.route_sync/work/drive_report/state.json`. Caches (scan 0.6 MB/segment, replay inputs, planner and replay results per arm in
-  `planner_v2/`, `replay_v2/`, `delta_v2/`) are in the same directory, keyed by the arm and its replay implementation
-  (`drive_replay.impl_key`: the replay / extraction code, the toggle defaults, the sender test helper and the working-tree content
-  of unpinned modules that differ from the commit; a delta names both arms' keys; the replay inputs by the extraction code), so a report survives the route retention.
+  `~/.route_sync/work/drive_report/state.json`. Caches (scan 0.6 MB/segment, replay inputs, replay and radar results per arm in `replay_v4/` and
+  `radar_v4/`) are in the same directory, keyed by the arm and its replay implementation (`drive_replay.impl_key`: the replay /
+  extraction code, the toggle defaults, the sender test helper and the working-tree content of unpinned modules that differ from the
+  commit; the replay inputs by the extraction code), so a report survives the route retention.
 - Stage A (`scan_segment`): one pass per rlog segment (+ qlog bookmarks) into compact series, incl. sendcan SCC12, wheel pulses and
   IMU (`review/kcs1_reps.read_route`). 2 spawn workers.
 - Stage B: engaged stops (cycle-1003 census rule, the definition behind the NEW/history case groups) and holds (engaged standstill
@@ -51,25 +51,6 @@ Run it right after each route sync (idempotent; copied logs only, no device acce
   commit, flag on vs off, open loop). The logged release-end race (the class E3 removes) is listed for every build.
   - E3 (`RELEASE_END_STOPPED_LEAD_REHOLD`, reference 2e39594627): PLAN section 60 re-hold checks; the after-re-hold grab counts only
     where the flag-off replay does not grab too (PLAN section 77).
-  - LINE (`SANTA_FE_STOP_LINE`, reference 56e1512892; `GOVERNOR_BAND_PROFILE` is derived from it): neither the line nor the band latch
-    is published, so the planner runs in lockstep on the logged planner inputs (`drive_replay.planner_run`, the eb5 pp6.py planner
-    arm; 20 s warm-up; input bound 3 or 10 ms, whichever matches the logged aTarget better per span) with the flag on and off. The arm
-    that drove (live: on; else off) replays the logged plan; the other one replays the logged plan + its planner delta, so frames
-    where the arms agree stay bit-identical. Planner fidelity (reference arm vs the logged aTarget) is printed per drive.
-  - LINE revert rules (`LINE_RULES`; eb4_lfl_final_build.json per-drive rule, corrected by eb5_lfl_r4_check.json and
-    LFL_CODE_REVIEW_astra.md), every one relative to the flag-off replay of the same drive: R1 code defects (braking-component
-    release > 0.125 per tick beyond OFF, positive floor, positive command capped, burst-hold failure, authority or deepening on a
-    provenance rejection), R2 uncertified-lead episode > 0.3 deeper (certificate off, out of the stopped class beyond the burst hold,
-    or a crawler: median vLead > 0.15 over 1 s), R3 queue restart binding (2 events), R4 every release/re-arm pump at the wire
-    (2 >= 0.10 or one >= 0.15), R5 landing (rest < 3.5 / min gap < 3.2 / wheel-stop gap > 6 m), R6 a_stop or stop wire <= -0.65
-    (2 stops), R7 crawl-then-grab, R8 downhill, R9 creeping-lead re-grab, R10 ownership / StopReq (clear -> set at rest within 1 s, `sim.gates.chatter`) / hold protocol, H5 (gap at first
-    motion > 0.3 m larger than OFF, no launch where OFF launches, false launch); R11 = Radek's ratings (the per-stop table has a
-    rating column). Landing rules: open loop cannot replay the motion of the arm that did not drive, so the logged landing and
-    command stand for the flag-on world (exact on a live drive; 'as if live' on a counterfactual drive) and the flag-off value is the
-    logged one minus the trial's command effect (travel difference up to the wheel stop, stop-level difference over the last
-    0.5 s); a landing rule trips only where that effect makes it worse by > 0.2 m / > 0.05 m/s^2.
-  - The per-stop table lists line (first arm time, speed, gap, armed seconds), extra braking (planner / wire), band latch, entry
-    bite on/off, rest, wheel-stop gap, a_stop, stop wire, launch command on/off with the gap difference, and the rules per stop.
   - RADAR: the trial was removed with the parked radar time-alignment candidate (cycle_20261006 PLAN section 15); rebuild it
     with a future radar candidate.
 - Output: `~/.route_sync/reports/drives/<route>.md` + `.json` and one line per drive in `INDEX.md`. Every section (stops, bookmarks,

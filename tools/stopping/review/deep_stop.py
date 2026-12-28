@@ -5,12 +5,7 @@ wheel-stop wire (cmd at last rolling frame), post-stop rebound, hold cmd, taxono
 import json
 import sys
 
-import capnp
-import zstandard
-
-REPO = "/Users/radoslawchybicki/Repos/openpilot-rch"
-capnp.remove_import_hook()
-LOG = capnp.load(f"{REPO}/cereal/log.capnp")
+from triage_one import read_events
 
 
 def main(path):
@@ -19,8 +14,7 @@ def main(path):
   fcs = []
   enabled = False
   t0 = None
-  raw = zstandard.ZstdDecompressor().decompress(open(path, "rb").read(), max_output_size=int(9e8))
-  for ev in LOG.Event.read_multiple_bytes(raw):
+  for ev in read_events(path):
     w = ev.which()
     t = ev.logMonoTime * 1e-9
     if t0 is None:

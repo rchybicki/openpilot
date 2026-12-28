@@ -22,6 +22,7 @@ from openpilot.tools.stopping.review.kcs_plant import GAIN, cells
 from openpilot.tools.stopping.review.plant_data import DECISION, OUTPUT, natural_entries
 
 DEST = DECISION / 'stage1'
+ARMS = dict(HEAD=(False, False), off=(False, False), floor=(True, False), flat=(False, True), both=(True, True))
 
 
 @cache
@@ -41,17 +42,14 @@ def head_controller():
   return modules[1].LongControl
 
 
-def replay_stop(entry, inputs):
+def replay_stop(entry, inputs, arms=tuple(ARMS)):
   rows = {}
   originals = stopping_flags.FINAL_FLOOR, stopping_flags.FLAT_LANDING
   cloudlog.disabled = True
   try:
-    for name, floor, flat, cls in [('HEAD', False, False, head_controller()),
-                                 ('off', False, False, longcontrol.LongControl),
-                                 ('floor', True, False, longcontrol.LongControl),
-                                 ('flat', False, True, longcontrol.LongControl),
-                                 ('both', True, True, longcontrol.LongControl)]:
-      stopping_flags.FINAL_FLOOR, stopping_flags.FLAT_LANDING = floor, flat
+    for name in arms:
+      cls = head_controller() if name == 'HEAD' else longcontrol.LongControl
+      stopping_flags.FINAL_FLOOR, stopping_flags.FLAT_LANDING = ARMS[name]
       trace = []
 
       def capture(lc, frame, command, sent, trace=trace):

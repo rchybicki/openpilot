@@ -1,8 +1,9 @@
 """stop_index conditioning semantics (flip-gate tooling): legacy 6-tuples unconditioned, new 7-tuples
 use only stopped-lead frames, and a new trace with no stopped-lead samples is EXCLUDED."""
 import sys
+from pathlib import Path
 
-sys.path.insert(0, "/Users/radoslawchybicki/Repos/openpilot-rch/tools/stopping/review")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stop_index import gov_approach_stats
 
 

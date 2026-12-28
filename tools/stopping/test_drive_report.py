@@ -189,187 +189,6 @@ def test_hook_line(capsys):
   assert os.path.basename(D.__file__) == 'drive_report.py'
 
 
-# ---- SANTA_FE_STOP_LINE trial rules: a clean synthetic stop trips nothing; each injection trips its rule ---------------------
-LINE = 'SANTA_FE_STOP_LINE'
-
-
-def _line_case(n_p=400):
-  """A stopped-lead approach (planner 20 Hz, replay 100 Hz): ego 5 -> 0 m/s by t = 15 s, lead stopped at a 4.5 m rest, the line
-  armed 5-12 s at -0.6 (the flag-off plan -0.4), released at J to the plan, then the service holds; launch at 19 s."""
-  t = np.arange(n_p) * 0.05
-  v = np.clip(5.0 - t / 3.0, 0.0, None)
-  s = np.r_[0.0, np.cumsum(v[1:] * 0.05)]
-  d = s[-1] + 4.5 - s
-  aoff = np.where(t < 15.0, -0.4, 0.0)
-  lf = np.full(n_p, np.nan)
-  armed = np.full(n_p, np.nan)
-  arm = (t >= 5.0) & (t < 12.0)
-  lf[arm], armed[arm] = -0.6, 1.0
-  rel = np.flatnonzero(t >= 12.0)[:2]     # J release 0.125 per tick from -0.6 to the plan -0.4
-  lf[rel], armed[rel] = (-0.475, -0.4 + 1e-3), 0.0
-  aon = np.where(np.isfinite(lf), np.fmin(aoff, np.nan_to_num(lf, nan=9.0)), aoff)
-  P = dict(t=t, ns=t * 1e9, v=v, d=d, vl=np.zeros(n_p), tid=np.full(n_p, 7.0), mp=np.ones(n_p), engaged=np.ones(n_p),
-           override=np.zeros(n_p), at=aon, ss=np.zeros(n_p), lf=lf, armed=armed, cmd=np.where(np.isfinite(lf), aoff, np.nan),
-           in_armed=np.r_[0.0, np.nan_to_num(armed[:-1])], cert=np.ones(n_p), pers=np.ones(n_p), prov=np.ones(n_p),
-           cls=np.ones(n_p), log_at=aon, log_ss=np.zeros(n_p))
-  Pf = dict(P, at=aoff.copy())
-  n_l = n_p * 5
-  tl = np.arange(n_l) * 0.01
-  vl_ = np.interp(tl, t, v)
-  wire_off = np.where(tl < 15.0, -0.4, np.where(tl < 19.0, -0.7, 0.5))
-  wire_on = np.interp(tl, t, np.where(np.isfinite(lf), np.fmin(-0.4, np.nan_to_num(lf, nan=9.0)), -0.4))
-  wire_on = np.where(tl < 15.0, wire_on, wire_off)
-  phase = np.where(tl < 13.0, 0, np.where(tl < 15.0, 1, np.where(tl < 19.0, 4, 5)))
-  base = dict(t=tl, stopreq=np.where((tl >= 15.0) & (tl < 19.0), 1, 0), lcs=np.where(tl < 15.0, 1, np.where(tl < 19.0, 2, 3)),
-              owning=np.ones(n_l, int), band=np.zeros(n_l, int), active=np.ones(n_l, int), rehold=np.zeros(n_l, int))
-  Ln = dict({k: x.copy() for k, x in base.items()}, wire=wire_on, phase=phase.copy())
-  Lf = dict({k: x.copy() for k, x in base.items()}, wire=wire_off.copy(), phase=phase.copy())
-  gap = np.interp(tl, t, d) + np.where(tl > 18.0, (tl - 18.0) * 1.0, 0.0)   # the lead departs at 18 s, 1 m/s
-  inp = dict(t=tl, v=vl_, gas=np.zeros(n_l, int), brake=np.zeros(n_l, int), act=np.ones(n_l, int), lead=np.ones(n_l, int), gap=gap,
-             vl=np.where(tl > 18.0, 1.0, 0.0), tid=np.full(n_l, 7))
-  stop = dict(id='9999_15.00', span='sp', kind='stop', t_ws=15.0, rest=4.5, min_gap=4.5, a_stop=-0.45)
-  return P, Pf, Ln, Lf, inp, stop
-
-
-def _rules(P, Pf, Ln, Lf, inp, stop, R=None):
-  inp['rec'] = Ln['wire']   # a live drive: the logged command is the flag-on arm's
-  ev = D.line_span_events(P, Pf, Ln, Lf, inp, 'sp')
-  row, ev2 = D.line_stop(stop, P, Pf, Ln, Lf, inp, R or {})
-  return ev + ev2, row
-
-
-def test_line_clean_stop_trips_nothing():
-  ev, row = _rules(*_line_case())
-  assert ev == [] and D.line_decide(ev) == []
-  assert row['line'] and row['line_t'] == pytest.approx(5.0) and row['plan_extra'] == pytest.approx(0.2)
-  assert row['go_on'] == row['go_off'] == pytest.approx(19.0, abs=0.02) and row['h5_dgap'] == 0.0
-
-
-def _trips(ev):
-  return [r for r, _ in D.line_decide(ev)]
-
-
-@pytest.mark.parametrize('inject, rule', [
-  ('release_step', 'R1'), ('positive_floor', 'R1'), ('positive_cap', 'R1'), ('burst_release', 'R1'), ('provenance', 'R1'),
-  ('uncertified', 'R2'), ('pump', 'R4'), ('crawl_grab', 'R7'), ('creep_regrab', 'R9'), ('legacy_stopping', 'R10'),
-  ('chatter', 'R10'), ('pid_hold', 'R10'), ('starting_hold', 'R10'), ('late_go', 'H5'), ('no_go', 'H5'), ('false_go', 'H5'),
-  ('landing_close', 'R5'), ('landing_long', 'R5'),
-  ('downhill', 'R8')])
-def test_line_rule_injections_trip(inject, rule):
-  P, Pf, Ln, Lf, inp, stop = _line_case()
-  t, tl = P['t'], Ln['t']
-  R = None
-  k = int(np.searchsorted(t, 8.0))
-  if inject == 'release_step':        # a binding line releases 0.3 in one tick (OFF flat)
-    P['lf'][k:k + 3] = -0.3
-    P['at'][k:k + 3] = -0.4
-  elif inject == 'positive_floor':
-    P['lf'][k:k + 3] = 0.2
-  elif inject == 'positive_cap':      # Astra P2: a positive seed holds +0.56 below a +0.8 command
-    P['cmd'][k:k + 8], P['lf'][k:k + 8], P['at'][k:k + 8] = 0.8, 0.56, 0.56
-  elif inject == 'burst_release':     # a 4-tick level burst of a still lead releases the armed line
-    P['vl'][k:k + 4] = 0.6
-    P['armed'][k + 1:k + 4] = 0.0
-  elif inject == 'provenance':        # an explicit provenance rejection while the line stays armed and deepens
-    P['prov'][k:k + 2] = 0.0
-    P['lf'][k + 1] = -0.7
-  elif inject == 'uncertified':       # the certificate drops while the line holds 0.4 below OFF
-    P['cert'][k:k + 10] = 0.0
-    P['lf'][k:k + 10] = P['at'][k:k + 10] = -0.8
-  elif inject == 'pump':              # release + re-arm within 1 s above 2.5 m/s; the wire gives and re-takes 0.2 vs OFF
-    k = int(np.searchsorted(t, 6.0))
-    P['armed'][k:k + 10] = 0.0
-    j = int(np.searchsorted(tl, 6.0))
-    Ln['wire'][j - 50:j + 50] = -0.6
-    Ln['wire'][j + 50:j + 80] = -0.4
-    Ln['wire'][j + 80:j + 200] = -0.6
-  elif inject == 'crawl_grab':        # 1.5 s crawl at 0.1 m/s, then the flag-on wire deepens 0.3 before the wheel stop
-    j0, j1 = int(np.searchsorted(tl, 13.0)), int(np.searchsorted(tl, 15.0))
-    inp['v'][j0:j1] = 0.1
-    Ln['wire'][j0:j1] = np.linspace(-0.3, -0.6, j1 - j0)
-    Lf['wire'][j0:j1] = -0.3
-    Ln['band'][j0:j1] = 1
-  elif inject == 'creep_regrab':      # RELEASE -> APPROACH at 0.3 m/s behind a creeping lead, the flag-on wire re-grabs 0.4
-    j = int(np.searchsorted(tl, 10.0))
-    Ln['phase'][j - 10:j], Ln['phase'][j:j + 100] = 5, 1
-    inp['v'][j - 10:j + 100], inp['vl'][j - 10:j + 100] = 0.3, 0.3
-    Ln['wire'][j:j + 100] = -1.0   # 0.4 below the -0.6 before the re-entry
-  elif inject == 'legacy_stopping':   # after the line: stopping wire -1.2 below 1.5 m/s without ownership, OFF owned
-    j0, j1 = int(np.searchsorted(tl, 13.5)), int(np.searchsorted(tl, 14.2))
-    Ln['lcs'][j0:j1], Ln['owning'][j0:j1], Ln['wire'][j0:j1] = 2, 0, -1.2
-  elif inject == 'chatter':           # StopReq clear + set within 0.5 s at rest, flag on only
-    j = int(np.searchsorted(tl, 16.5))
-    Ln['stopreq'] = Ln['stopreq'].copy()
-    Ln['stopreq'][j:j + 50] = 0
-  elif inject in ('pid_hold', 'starting_hold'):   # the flag-on service holds at rest in pid / LongControl 'starting' under it
-    j0, j1 = int(np.searchsorted(tl, 16.0)), int(np.searchsorted(tl, 16.5))
-    Ln['lcs'][j0:j1] = 1 if inject == 'pid_hold' else 3
-  elif inject == 'late_go':           # flag on launches 1.5 s after OFF: the lead has departed 1.5 m further
-    j0, j1 = int(np.searchsorted(tl, 19.0)), int(np.searchsorted(tl, 20.5))
-    Ln['wire'] = Ln['wire'].copy()
-    Ln['wire'][j0:j1], Ln['stopreq'] = -0.7, np.where((tl >= 15.0) & (tl < 20.5), 1, 0)
-  elif inject == 'no_go':             # flag on never commands the launch the flag-off arm commands
-    Ln['wire'] = np.where(tl >= 15.0, -0.7, Ln['wire'])
-    Ln['stopreq'] = np.where(tl >= 15.0, 1, 0)
-  elif inject == 'false_go':          # flag on goes at 16 s toward the still-stopped lead
-    Ln['wire'] = np.where((tl >= 16.0) & (tl < 19.0), 0.4, Ln['wire'])
-    Ln['stopreq'] = np.where((tl >= 15.0) & (tl < 16.0), 1, 0)
-  elif inject in ('landing_close', 'downhill'):   # the band brakes 0.2 less than OFF in the band: the flag-off rest is ~0.4 m longer
-    j0, j1 = int(np.searchsorted(tl, 13.0)), int(np.searchsorted(tl, 15.0))
-    Ln['wire'][j0:j1] = Lf['wire'][j0:j1] + 0.2
-    Ln['band'][j0:j1] = 1
-    stop['rest'] = stop['min_gap'] = 3.3 if inject == 'landing_close' else 3.7
-    if inject == 'downhill':
-      R = dict(cc=np.column_stack([tl, np.ones(len(tl)), np.ones(len(tl)), np.zeros(len(tl)), np.full(len(tl), -0.03)]))
-  elif inject == 'landing_long':      # the line brakes 0.2 more for 5 s and the car rests 6.5 m back
-    j0, j1 = int(np.searchsorted(tl, 10.0)), int(np.searchsorted(tl, 15.0))
-    Ln['wire'][j0:j1] = Lf['wire'][j0:j1] - 0.2
-    inp['gap'] = inp['gap'] + 2.0
-  ev, _ = _rules(P, Pf, Ln, Lf, inp, stop, R=R)
-  assert rule in {e['rule'] for e in ev}, ev
-  assert rule in _trips(ev), (inject, ev)
-
-
-def test_line_count_rules_need_two_events():
-  """R3 (queue restart) and R6 (a_stop) revert on 2 events per drive; R4 on 2 pumps >= 0.10 or one >= 0.15."""
-  def e(rule, value=1.0):
-    return dict(rule=rule, span='s', t=0.0, v=0.0, what='', value=value)
-  assert _trips([e('R3')]) == [] and _trips([e('R3'), e('R3')]) == ['R3']
-  assert _trips([e('R6')]) == [] and _trips([e('R6'), e('R6')]) == ['R6']
-  assert _trips([e('R4', 0.12)]) == [] and _trips([e('R4', 0.12), e('R4', 0.11)]) == ['R4'] and _trips([e('R4', 0.16)]) == ['R4']
-  assert _trips([e('R4', 0.07), e('R4', 0.08)]) == []
-
-
-def test_line_queue_restart_and_a_stop_inject():
-  P, Pf, Ln, Lf, inp, stop = _line_case()
-  t, tl = P['t'], Ln['t']
-  for a in (5.2, 6.2):                # two launches of the lead above 2.5 m/s while the line binds 0.2 below OFF for 0.7 s
-    k0, k1 = int(np.searchsorted(t, a)), int(np.searchsorted(t, a + 0.7))
-    P['vl'][k0:k1] = 0.8
-    P['d'][k0:k1] += np.arange(k1 - k0) * 0.04   # it moves (not a burst)
-  ev, _ = _rules(P, Pf, Ln, Lf, inp, stop)
-  assert [x['rule'] for x in ev].count('R3') == 2 and 'R3' in _trips(ev)
-  P, Pf, Ln, Lf, inp, stop = _line_case()
-  j0 = int(np.searchsorted(tl, 14.5))
-  Ln['wire'][j0:int(np.searchsorted(tl, 15.0)) + 1] = -0.7   # the flag-on stop wire 0.3 deeper over the last 0.5 s
-  stop['a_stop'] = -0.70
-  ev, row = _rules(P, Pf, Ln, Lf, inp, stop)
-  assert [x['rule'] for x in ev] == ['R6'] and row['a_off'] == pytest.approx(-0.4, abs=0.02)
-  ev, _ = _rules(P, Pf, Ln, Lf, inp, dict(stop, a_stop=-0.60))   # not <= -0.65: no event
-  assert ev == []
-
-
-def test_plan_targets_delta_on_the_logged_plan():
-  ns = np.arange(4) * 5e7
-  P = dict(ns=ns, at=np.array([-0.5, -0.6, -0.7, -0.7]), ss=np.zeros(4), log_at=np.array([-0.4, -0.4, -0.5, -0.5]))
-  ref = dict(ns=ns, at=np.array([-0.4, -0.4, -0.5, -0.5]), ss=np.zeros(4))
-  frames = [dict(t=x * 1e-9 + 0.01, target=y, should_stop=False) for x, y in zip(ns, P['log_at'], strict=True)]
-  tg, ss, matched = DR.plan_targets(frames, P, ref)
-  assert matched == 4 and tg == pytest.approx([-0.5, -0.6, -0.7, -0.7]) and ss == [False] * 4
-  same, _, _ = DR.plan_targets(frames, dict(P, at=ref['at']), ref)
-  assert same == [f['target'] for f in frames]   # equal arms: bit-identical to the logged plan
-
-
 def test_e3_grab_rule_is_relative_to_flag_off():
   rh = np.zeros(800, int)
   rh[50:200] = 1
@@ -389,7 +208,7 @@ def test_markdown_renders_every_section_without_stops():
              holds=[dict(t_start=1.0, t_end=5.0)], bookmark_matches=[dict(t=3.0, stop=None, hold=1.0, how='hold')], races=[], trials={},
              replay='no engaged driving', summary='s', scan_errors=[])
   md = D.markdown(rep)
-  for head in ('## Stops', '## Bookmarks', '## Release-end races', '## Trial E3', '## Trial LINE', '## Trial BUNDLE', '## Trial LAUNCH'):
+  for head in ('## Stops', '## Bookmarks', '## Release-end races', '## Trial E3', '## Trial BUNDLE', '## Trial LAUNCH'):
     assert head in md
   assert '3.00 -> hold 1.0 (hold)' in md
 
@@ -414,16 +233,15 @@ def test_snapshot_override_derives_band_flag(tmp_path, monkeypatch):
   if DR.full_sha('56e1512892') is None:
     pytest.skip('trial build not in this clone')
   monkeypatch.setattr(DR, 'WORK', tmp_path)
-  files, _, _ = DR.snapshot(DR.full_sha('56e1512892'), {LINE: False})
+  files, _, _ = DR.snapshot(DR.full_sha('56e1512892'), {'SANTA_FE_STOP_LINE': False})
   ns: dict = {}
   exec(Path(files['openpilot.selfdrive.controls.lib.stopping_flags']).read_text(), ns)  # constants only
-  assert ns[LINE] is False and ns['GOVERNOR_BAND_PROFILE'] is False and ns[E3] is True
+  assert ns['SANTA_FE_STOP_LINE'] is False and ns['GOVERNOR_BAND_PROFILE'] is False and ns[E3] is True
 
 
 # ---- Astra tooling review findings 7-10 ----------------------------------------------------------------------------------------
 def test_cache_key_follows_the_replay_implementation(tmp_path, monkeypatch):
-  """Finding 7: a replay / extraction code change (or an unpinned working-tree module) starts a new cache; the delta cache names both
-  arms' keys."""
+  """Finding 7: a replay / extraction code change (or an unpinned working-tree module) starts a new cache."""
   head = DR.full_sha('HEAD')
   impl = tmp_path / 'impl.py'
   impl.write_text('A = 1\n')
@@ -432,7 +250,7 @@ def test_cache_key_follows_the_replay_implementation(tmp_path, monkeypatch):
   assert k1.startswith(DR.arm_key(head, {})) and D.cache_key(head, {}) == k1
   impl.write_text('A = 2\n')
   k2 = D.cache_key(head, {})
-  assert k2 != k1 and D._cache_dir('delta', k2, 'ref') != D._cache_dir('delta', k1, 'ref')
+  assert k2 != k1 and D._cache_dir('replay', k2) != D._cache_dir('replay', k1)
   monkeypatch.setattr(DR, 'git', lambda *a: b'selfdrive/car/x.py\n' if a[0] == 'diff' else b'')   # an unpinned module differs ...
   monkeypatch.setattr(DR, 'REPO', tmp_path)
   (tmp_path / 'selfdrive/car').mkdir(parents=True)
@@ -467,7 +285,6 @@ def test_interrupted_approach_and_takeover_get_trial_windows(tmp_path, monkeypat
     got[flag] = spans
     return dict(flag=flag, name=T['name'], mode='live', base=base[:10], in_build=True, spans_failed=[], checks=[], stops=[], trips=[], events=[],
                 plan_fidelity=[], revert=[], verdict='PASS')
-  monkeypatch.setattr(D, 'trial_line', trial)
   monkeypatch.setattr(D, 'trial_e3', trial)
   rep = D.report_route('00009999--abcdef0123')
   assert rep['stops'] == [] and rep['interrupted'] == [dict(kind='stop', t_ws=rescued[0]['t_ws'])]
@@ -508,15 +325,6 @@ def test_main_prints_launch_trips_without_evidence(tmp_path, monkeypatch, capsys
   assert 'L5: -; 2249.80' in out and 'R1: 1.00 late' in out
   unpaired = dict(t=None, clear_off=2249.14, flag_only=False, reholds=0, reholds_off=0, jerk=None, violations=['L5'])
   assert D.launch_decide([unpaired], live=True) == [dict(rule='L5', n=1, at=[2249.14])], "an unpaired row names its flag-off launch"
-
-
-def test_r10_chatter_is_clear_then_set_not_a_late_set_and_launch_clear():
-  """Finding 10: ON sets StopReq late (18.5 s) and clears it at the normal launch (19 s): one episode, no R10."""
-  P, Pf, Ln, Lf, inp, stop = _line_case()
-  tl = Ln['t']
-  Ln['stopreq'] = np.where((tl >= 18.5) & (tl < 19.0), 1, 0)
-  ev = D.line_span_events(P, Pf, Ln, Lf, inp, 'sp')
-  assert not [e for e in ev if e['rule'] == 'R10']
 
 
 # ---- the defect bundle (C2 C3 C4 SR C6; cycle_20261009/PLAN.md section 31) -----------------------------------------------------
@@ -1175,6 +983,8 @@ def test_starting_under_hold_ends_at_the_first_driver_input():
 
 def _land_2235():
   R = D.load_route('00002235--991a0dec17')
+  if 'cs' not in R:
+    pytest.skip('no stage-A scan of 00002235 cached')
   stops = D.engaged_stops(R)
   for s in stops:
     s['id'] = f"2235_{s['t_ws']:.2f}"

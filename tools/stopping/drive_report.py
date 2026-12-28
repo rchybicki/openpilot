@@ -40,14 +40,13 @@ LCS = {'off': 0, 'pid': 1, 'stopping': 2, 'starting': 3}
 PHASES = ('INACTIVE', 'APPROACH_GLIDE', 'PRE_STOP_EASE', 'RAMP_TO_HOLD', 'HOLD', 'RELEASE')   # stopping_service.Phase order
 HOLD_PHASES = ('RAMP_TO_HOLD', 'HOLD')
 G = 9.81
+APPROACH_S = 30.0
 FIDELITY_SKIP_S = 1.0         # replay warm-up excluded from the fidelity check (frame 0 has no previous output)
 # the defect bundle's flags (one trial; cycle_20261009/PLAN.md sections 28-32)
 BUNDLE = dict(C2='RELEASE_GO_EVIDENCE_KEEP', C3='OWNED_STARTING_TRANSIT', C4='SERVICE_HOLD_ENTERS_STOPPING', SR='STOPREQ_SETTLED_SET',
               C6='HOLD_DEPARTURE_RELEASE')
 # trial flag (a bundle: its name and flags) -> reference commit (first car build with the flag) for the counterfactual on drives without it
 TRIALS = {'RELEASE_END_STOPPED_LEAD_REHOLD': dict(name='E3', ref='2e39594627', doc='cycle_20261003/PLAN.md sections 56-61'),
-          'SANTA_FE_STOP_LINE': dict(name='LINE', ref='56e1512892', doc='cycle_20261003/PLAN.md sections 72-79, eb4 per-drive rule ' +
-                                     'with the eb5 corrections and LFL_CODE_REVIEW_astra.md'),
           'C2_C3_C4_SR_C6': dict(name='BUNDLE', ref='1fec042456', flags=tuple(BUNDLE.values()),
                                  doc='cycle_20261009/PLAN.md sections 28-32, per-drive rules section 31'),
           'DELIVERED_LANDING': dict(name='LAND', ref=None, doc='cyc_1013/landing/PROPOSAL.md section 5 (logged landings; no replay)'),
@@ -325,7 +324,7 @@ def engaged_stops(R, interrupted=False):
     j0, j1 = rng(cc, ts - 4.0, ts)
     if (j1 - j0 < 100 or not np.all(cc[j0:j1, 2] > 0)) != interrupted:
       continue
-    a0, a1 = rng(cc, ts - LR['approach_s'], ts)
+    a0, a1 = rng(cc, ts - APPROACH_S, ts)
     if interrupted and not np.any(cc[a0:a1, 2] > 0):
       continue
     k0, k1 = rng(cs, ts - 15.0, ts)
@@ -390,7 +389,7 @@ def replay_spans(route, R, stops, hlds, tko=()):
   >= 2.5 m/s - 15 s, to hold end + 8 s) and takeover windows (tko: the approach 30 s before to 8 s after), merged when they overlap or
   touch within 2 s (launch/spans.py)."""
   cs = R['cs']
-  wins = [(t - LR['approach_s'], t + 8.0) for t in tko]
+  wins = [(t - APPROACH_S, t + 8.0) for t in tko]
   for s in stops:
     t8 = last_above(cs, s['t_ws'], 8.0, 120.0)
     tl = s['t_ws'] if s['kind'] == 'rolling' else launch_after(cs, s['t_ws'])
@@ -672,18 +671,17 @@ def release_end_races(R):
 
 
 # ==== replay arms ==========================================================================================================
-# Three job kinds per arm (one spawn pool per arm, PROCESSES workers, cached per span):
-#   replay  - LongControl + service + sender on the logged plan (fidelity, E3 arms, the line trial's reference arm);
-#   planner - the arm's LongitudinalPlanner in lockstep on the logged planner inputs, at every PLAN_BOUND_MS;
-#   delta   - the replay with the plan = logged + (this arm's planner - the reference arm's planner) (the line trial's other arm).
-def _cache_dir(kind, key, ref_key=None):
-  return WORK / f'{kind}_v{DR.CACHE_V}' / (key if ref_key is None else f'{key}__vs__{ref_key}')
+# Two job kinds per arm (one spawn pool per arm, PROCESSES workers, cached per span):
+#   replay - LongControl + service + sender on the logged plan;
+#   radar  - radard on the logged radar inputs, then the planner and the replay on what it publishes (RADARD_NEAREST_RETURN).
+def _cache_dir(kind, key):
+  return WORK / f'{kind}_v{DR.CACHE_V}' / key
 
 
 def cache_key(commit, overrides):
   """Cache key of one arm: the arm (commit + overrides) and its replay implementation (drive_replay.impl_key with this module's job
-  code). A delta cache names both arms' keys, so a planner change invalidates the deltas built on it."""
-  code = ''.join(inspect.getsource(f) for f in (_job, load_planner, pick_bound, plan_fidelity))
+  code)."""
+  code = inspect.getsource(_job)
   return DR.arm_key(commit, overrides) + '_' + DR.impl_key(commit, code)
 
 
@@ -691,40 +689,13 @@ def _arm_init(commit, overrides):
   DR.load(commit, overrides)
 
 
-def load_planner(key, span):
-  """{bound_ms: columns} + 'origin_ns' of a cached planner job."""
-  with np.load(_cache_dir('planner', key) / f'{span}.npz') as z:
-    out = {b: {c: z[f'{b}__{c}'] for c in DR.ICOLS + DR.PCOLS} for b in DR.PLAN_BOUND_MS}
-    out['origin_ns'] = int(z['origin_ns'])
-  return out
-
-
-def plan_fidelity(P, lo):
-  """Reference planner replay vs the logged aTarget on the engaged ticks inside the span (the warm-up excluded)."""
-  t = (P['ns'] - P['origin_ns']) * 1e-9 if 'origin_ns' in P else P['t']
-  k = (t >= lo) & (P['engaged'] > 0.5)
-  d = np.abs(P['at'][k] - P['log_at'][k])
-  return dict(ticks=int(k.sum()), over_005=int((d > 0.05).sum()), max=round(float(d.max()), 3) if len(d) else None,
-              ss_diff=int(np.sum(P['ss'][k] != P['log_ss'][k])))
-
-
-def pick_bound(Q, lo):
-  """The input bound whose reference planner replay matches the logged plan best inside the span (ties: the smaller)."""
-  return min(DR.PLAN_BOUND_MS, key=lambda b: (plan_fidelity(dict(Q[b], origin_ns=Q['origin_ns']), lo)['over_005'], b))
-
-
 def _job(job):
-  kind, span, key, ref_key = job
-  out = _cache_dir(kind, key, ref_key) / f"{span['span']}.npz"
+  kind, span, key = job
+  out = _cache_dir(kind, key) / f"{span['span']}.npz"
   if out.exists():
     return span['span'], 'cached'
   try:
-    if kind == 'planner':
-      ev = DR.planner_events(span['route'], span['lo'], span['hi'])
-      P = DR.planner_run(ev, DR.PLAN_BOUND_MS)
-      r = {f'{b}__{c}': v for b, cols in P.items() for c, v in cols.items()}
-      r['origin_ns'] = np.array(ev['origin'], dtype=np.int64)
-    elif kind == 'radar':
+    if kind == 'radar':
       from openpilot.tools.stopping.sim import radar_replay as RR, replay as RP
       E = RP.span_events(span['route'], span['lo'], span['hi'])
       if E is None:
@@ -757,16 +728,7 @@ def _job(job):
       r.update(lc_gap_log=np.array([float(f['kw']['lead_d_rel']) for f in d['frames']]), lc_plan_matched=np.array(matched),
                lc_lead_read=np.array(read), lc_lead_swapped=np.array(swapped), lc_frames=np.array(len(frames)))
     else:
-      d = DR.frames_for(span)
-      plan = None
-      if kind == 'delta':
-        P, Q = load_planner(key, span['span']), load_planner(ref_key, span['span'])
-        b = pick_bound(Q, span['lo'])
-        tg, ss, matched = DR.plan_targets(d['frames'], P[b], Q[b])
-        plan = (tg, ss)
-      r = DR.run(d, plan)
-      if kind == 'delta':
-        r.update(bound=np.array(b), matched=np.array(matched))
+      r = DR.run(DR.frames_for(span))
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.name + f'.tmp{os.getpid()}.npz')
     np.savez_compressed(tmp, **r)
@@ -786,15 +748,15 @@ def radar_key(commit, overrides):
   return cache_key(commit, overrides) + '_' + hashlib.sha1(''.join(f.read_text() for f in RADAR_IMPL).encode()).hexdigest()[:8]
 
 
-def run_arm(commit, overrides, spans, log, kind='replay', ref_key=None):
-  """Run one job kind on one arm. Returns {span: columns or error string} (planner: load_planner's dict)."""
+def run_arm(commit, overrides, spans, log, kind='replay'):
+  """Run one job kind on one arm. Returns {span: columns or error string}."""
   key = radar_key(commit, overrides) if kind == 'radar' else cache_key(commit, overrides)
-  cdir = _cache_dir(kind, key, ref_key)
+  cdir = _cache_dir(kind, key)
   todo = [s for s in spans if not (cdir / f"{s['span']}.npz").exists()]
   if todo:
     t0 = time.monotonic()
     with get_context('spawn').Pool(min(PROCESSES, len(todo)), initializer=_arm_init, initargs=(commit, overrides)) as pool:
-      for name, msg in pool.imap_unordered(_job, [(kind, s, key, ref_key) for s in sorted(todo, key=lambda s: s['lo'] - s['hi'])], chunksize=1):
+      for name, msg in pool.imap_unordered(_job, [(kind, s, key) for s in sorted(todo, key=lambda s: s['lo'] - s['hi'])], chunksize=1):
         if msg.startswith('ERROR'):
           log(f'  {kind} {cdir.name} {name}: {msg}')
     log(f'  {kind} {cdir.name}: {len(todo)} spans in {time.monotonic() - t0:.0f} s')
@@ -802,11 +764,8 @@ def run_arm(commit, overrides, spans, log, kind='replay', ref_key=None):
   for s in spans:
     p = cdir / f"{s['span']}.npz"
     if p.exists():
-      if kind == 'planner':
-        res[s['span']] = load_planner(key, s['span'])
-      else:
-        with np.load(p) as z:
-          res[s['span']] = {k: z[k] for k in z.files}
+      with np.load(p) as z:
+        res[s['span']] = {k: z[k] for k in z.files}
     else:
       err = p.with_suffix('.err')
       res[s['span']] = err.read_text().strip().splitlines()[-1] if err.exists() else 'missing'
@@ -1195,330 +1154,8 @@ def markdown_launch(rep, tr):
   return L
 
 
-# ==== SANTA_FE_STOP_LINE trial (entry bite: planner stop line + band-consistent governor) ==================================
-# The per-drive revert rules (cycle_20261003: eb4_lfl_final_build.json per_drive_rule, corrected by eb5_lfl_r4_check.json and
-# LFL_CODE_REVIEW_astra.md): every rule compares the flag-on arm with the flag-off replay of the same drive (PLAN section 77).
-# Neither the line nor the band latch is published: the planner lockstep replay reconstructs the line, the replay's service the
-# band latch. Open loop: the logged motion is the same in both arms, so landing effects (rest, gaps, a_stop) of the arm that did
-# not drive are estimated from the wire difference (double integral up to the wheel stop; mean over the last 0.5 s).
-LR = dict(rel_tick=0.125, j_release=2.5, out_v=0.3, rise=0.05, burst_ticks=8, moved=0.3, uncert=0.3, crawl_vl=0.15, crawl_ticks=20,
-          queue_vl=0.5, queue_v=2.5, queue_bind=0.1, queue_s=0.5, rearm_s=2.0, rearm_v=2.5, pump=0.10, pump_any=0.15, pump_info=0.05,
-          rest=3.5, min_gap=3.2, ws_gap=6.0, worse_m=0.2, a_stop=-0.65, capture=-0.60, worse_a=0.05, crawl_lo=0.02, crawl_hi=0.2,
-          crawl_s=0.8, crawl_deepen=0.1, downhill=-2.0, downhill_rest=3.8, hold_move=0.3, creep_grab=0.3, creep_v=0.5, own_wire=-1.0,
-          own_v=1.5, own_after_s=10.0, own_s=0.2, h5_gap=0.3, approach_s=30.0)
-# rule -> (what trips it, events per drive that revert); R4 also reverts on one event >= pump_any
-LINE_RULES = {
-  'R1': ('code defect: braking-component release > 0.125 per tick beyond OFF, positive floor, positive command capped, burst-hold ' +
-         'failure, authority/deepening on a provenance rejection', 1),
-  'R2': ('line episode > 0.3 deeper than OFF behind a lead not certified stopped (stop-commit certificate off, out of the stopped ' +
-         'class beyond the burst hold, or a crawler: median radar vLead > 0.15 over the last 1 s of the episode)', 1),
-  'R3': ('queue restart: the line binds > 0.1 below OFF for > 0.5 s after vLead >= 0.5 above 2.5 m/s', 2),
-  'R4': ('line release/re-arm pump at the wire vs OFF (every re-arm within 2 s above 2.5 m/s): >= 0.10', 2),
-  'R5': ('landing of an affected stop worse than OFF: rest < 3.5 m, min gap < 3.2 m or wheel-stop gap > 6 m', 1),
-  'R6': ('a_stop <= -0.65 (or stop wire <= -0.65 after a capture < -0.60) worse than OFF', 2),
-  'R7': ('crawl-then-grab: > 0.8 s at 0.02-0.2 m/s, then a wire deepening >= 0.1 (beyond OFF) before the wheel stop', 1),
-  'R8': ('downhill (grade <= -2 %), affected stop: rest < 3.8 m worse than OFF, or > 0.3 m motion in HOLD with a shallower hold', 1),
-  'R9': ('creeping lead: a service re-entry below 0.5 m/s re-grabs >= 0.3 (beyond OFF)', 1),
-  'R10': ('ownership / StopReq beyond OFF: stopping wire <= -1.0 below 1.5 m/s without service ownership after a line episode, ' +
-          'StopReq chatter at rest, a hold at rest in pid, starting under a hold', 1),
-  'H5': ('gap at first motion > 0.3 m larger than OFF, no launch command where OFF launches, or a false launch', 1),
-  'R11': ('Radek: an affected stop rated late / long, or an unwanted rolling arrival (s20 class) -- from the ratings', 0),
-}
-
-
 def _i(t, x):
   return int(np.clip(np.searchsorted(t, x), 0, max(len(t) - 1, 0)))
-
-
-def _ev(rule, span, t, v, what, value, **kw):
-  return dict(rule=rule, span=span, t=round(float(t), 2), v=None if v is None else round(float(v), 2), what=what,
-              value=round(float(value), 3), **kw)
-
-
-def line_state(Pn):
-  """Line activity on the planner ticks: act (floor present), armed (not releasing), bind (the floor is the output)."""
-  lf = Pn['lf']
-  act = np.isfinite(lf)
-  armed = act & (np.nan_to_num(Pn['armed']) > 0.5)
-  bind = act & (np.abs(Pn['at'] - np.where(act, lf, 0.0)) < 1e-6)
-  return act, armed, bind
-
-
-def lead_ground(t, v, d):
-  """Lead ground position: range + ego travel (good for a 0.3 m 'did not move' test over 1.5 s, not for a speed)."""
-  return d + np.r_[0.0, np.cumsum(np.maximum(v[1:], 0.0) * np.diff(t))]
-
-
-def line_span_events(Pn, Pf, Ln, Lf, inp, span):
-  """R1-R4, R9, R10 on one span. Pn / Pf: flag-on / flag-off planner columns on the same ticks (+ route-relative 't');
-  Ln / Lf: flag-on / flag-off replay columns; inp: the logged inputs (drive_replay.inputs)."""
-  out = []
-  t, v, vl, d = Pn['t'], Pn['v'], Pn['vl'], Pn['d']
-  n = len(t)
-  if n < 3:
-    return out
-  ok = (Pn['engaged'] > 0.5) & (Pn['override'] < 0.5)
-  aon, aoff, lf, cmd = Pn['at'], Pf['at'], Pn['lf'], Pn['cmd']
-  act, armed, bind = line_state(Pn)
-  # R1 code defects
-  for k in range(1, n):
-    if bind[k - 1] and ok[k - 1] and ok[k]:
-      dr = min(aon[k], 0.0) - min(aon[k - 1], 0.0)   # the braking component (the hand-back to a positive command is specified)
-      if dr > max(LR['rel_tick'], LR['j_release'] * (t[k] - t[k - 1])) + 1e-6 and dr > min(aoff[k], 0.0) - min(aoff[k - 1], 0.0) + 1e-6:
-        out.append(_ev('R1', span, t[k], v[k], 'braking-component release beyond OFF in one tick', dr))
-  for i0, i1 in runs(act & (np.nan_to_num(lf) > 1e-9)):
-    out.append(_ev('R1', span, t[i0], v[i0], f'positive line floor ({i1 - i0} ticks)', np.nanmax(lf[i0:i1])))
-  pcap = bind & (np.nan_to_num(cmd) > 1e-9) & (aon > 1e-9) & (np.nan_to_num(lf) < np.nan_to_num(cmd) - 1e-9)
-  for i0, i1 in runs(pcap):
-    out.append(_ev('R1', span, t[i0], v[i0], f'positive command capped by the line ({i1 - i0} ticks)', cmd[i0] - aon[i0]))
-  xl = lead_ground(t, v, d)
-  tid = Pn['tid']
-  for k0, k1 in runs(np.isfinite(vl) & (vl > LR['out_v']) & ok):
-    if k0 == 0 or not armed[k0 - 1] or k1 - k0 > LR['burst_ticks'] or not np.all(tid[k0 - 1:k1] == tid[k0 - 1]):
-      continue
-    if np.nanmax(vl[k0:k1]) >= vl[k0] + LR['rise']:
-      continue   # the speed rose: a launch, which the line may release on
-    k15 = _i(t, t[k0] + 1.5)
-    if np.isfinite(xl[k15] - xl[k0 - 1]) and xl[k15] - xl[k0 - 1] >= LR['moved']:
-      continue   # the lead moved
-    if np.any(~armed[k0:k1]):
-      out.append(_ev('R1', span, t[k0], v[k0], f'burst-hold failure: released during a {k1 - k0}-tick level excursion of a lead ' +
-                     'that did not move', float(np.nanmax(vl[k0:k1]))))
-  lead = np.isfinite(tid)   # a dropped lead frame is held by design (no provenance or certificate on it)
-  prov_ok = np.nan_to_num(Pn['prov'], nan=1.0) > 0.5
-  in_armed = np.nan_to_num(Pn['in_armed']) > 0.5
-  for k in np.flatnonzero(ok & lead & ~prov_ok & (in_armed | armed)):
-    deeper = k > 0 and act[k] and act[k - 1] and lf[k] < lf[k - 1] - 1e-9
-    if armed[k] or deeper:
-      out.append(_ev('R1', span, t[k], v[k], 'line ' + ('armed' if not in_armed[k] else 'kept authority') + ' on a provenance rejection'
-                     + (' and deepened' if deeper else ''), lf[k]))
-  # R2 a lead not certified stopped while the line is armed (range + odometry ground speed is too noisy for this: 0.5-1.6 m/s
-  # behind stopped leads on 00002235, so the planner's own certificate / class and the radar speed decide)
-  cls = np.nan_to_num(Pn['cls'], nan=1.0) > 0.5
-  cert = ~(lead & cls) | (np.nan_to_num(Pn['cert'], nan=1.0) > 0.5)   # judged on an in-class lead (excursions: outc)
-  outc = np.zeros(n, bool)
-  for i0, i1 in runs(armed & ~cls):
-    outc[i0 + LR['burst_ticks']:i1] = True   # the code ends a line after the burst hold
-  crawler = np.zeros(n, bool)
-  vl0 = np.nan_to_num(vl)
-  for i0, i1 in runs(armed):
-    for k in range(i0 + LR['crawl_ticks'] - 1, i1):
-      crawler[k] = np.median(vl0[k - LR['crawl_ticks'] + 1:k + 1]) > LR['crawl_vl']
-  unc = armed & ok & (~cert | outc | crawler)
-  for i0, i1 in runs(unc & (aoff - aon > LR['uncert'])):
-    why = ', '.join(x for x, m in (('certificate off', ~cert), ('out of the stopped class', outc), ('crawler', crawler)) if m[i0:i1].any())
-    out.append(_ev('R2', span, t[i0], v[i0], f'line {np.max(aoff[i0:i1] - aon[i0:i1]):.2f} deeper than OFF for {t[i1 - 1] - t[i0] + 0.05:.2f} s ' +
-                   f'({why})', np.max(aoff[i0:i1] - aon[i0:i1])))
-  # R3 queue restart
-  for k0, k1 in runs(np.isfinite(vl) & (vl >= LR['queue_vl']) & (v > LR['queue_v']) & ok):
-    b = act[k0:k1] & (aoff[k0:k1] - aon[k0:k1] > LR['queue_bind'])
-    s = float(np.sum(np.diff(t[k0:k1 + 1] if k1 < n else np.r_[t[k0:k1], t[-1] + 0.05])[b]))
-    if s > LR['queue_s']:
-      out.append(_ev('R3', span, t[k0], v[k0], f'queue restart: line binds > 0.1 below OFF for {s:.2f} s after vLead >= 0.5', s))
-  # R4 every release -> re-arm within 2 s above 2.5 m/s, at the wire (rearm_wire.py, relative to OFF)
-  tl, dw = Ln['t'], Ln['wire'] - Lf['wire']
-  k = 1
-  while k < n:
-    if armed[k - 1] and not armed[k] and v[k] > LR['rearm_v'] and ok[k]:
-      j = k
-      while j < n and not armed[j]:
-        j += 1
-      if j < n and t[j] - t[k] <= LR['rearm_s']:
-        j0, je, jr = (int(np.searchsorted(tl, t[k])), min(int(np.searchsorted(tl, t[j] + 0.3)) + 1, len(dw)),
-                      int(np.searchsorted(tl, t[j] + 1.5)) + 1)
-        if 0 < j0 < je:
-          jm = j0 + int(np.argmax(dw[j0:je]))
-          give, red = float(dw[jm] - dw[j0 - 1]), float(dw[jm] - np.min(dw[jm:max(jr, jm + 1)]))
-          if min(give, red) >= LR['pump_info']:
-            vmax = np.nanmax(vl[k:j + 1]) if np.isfinite(vl[k:j + 1]).any() else np.nan
-            out.append(_ev('R4', span, t[k], v[k], f're-arm after {t[j] - t[k]:.2f} s: wire gives {give:.3f}, re-deepens {red:.3f} vs OFF ' +
-                           f'(vLead max {vmax:.2f})', min(give, red)))
-      k = j
-    k += 1
-  # R9 creeping lead re-grab (service re-entry below 0.5 m/s while moving behind a moving lead)
-  ph, vv = Ln['phase'], inp['v']
-  for k in np.flatnonzero(np.isin(ph[1:], (1, 2)) & np.isin(ph[:-1], (0, 5))) + 1:
-    if LR['crawl_lo'] < vv[k] < LR['creep_v'] and inp['lead'][k] and inp['vl'][k] > 0.05:
-      kk = max(int(np.searchsorted(tl, tl[k] + 1.0)), k + 1)
-      g_on, g_off = Ln['wire'][k - 1] - Ln['wire'][k:kk].min(), Lf['wire'][k - 1] - Lf['wire'][k:kk].min()
-      if g_on >= LR['creep_grab'] and g_on > g_off + LR['worse_a']:
-        out.append(_ev('R9', span, tl[k], vv[k], f're-entry re-grab {g_on:.2f} (OFF {g_off:.2f}) behind a lead at {inp["vl"][k]:.2f} m/s', g_on))
-  # R10 ownership / StopReq / hold protocol, flag on beyond flag off
-  t_act = t[act]
-  last = np.searchsorted(t_act, tl, side='right') - 1
-  recent = (last >= 0) & (tl - t_act[np.clip(last, 0, max(len(t_act) - 1, 0))] <= LR['own_after_s']) if len(t_act) else np.zeros(len(tl), bool)
-
-  def legacy(L):
-    return (vv < LR['own_v']) & (L['lcs'] == LCS['stopping']) & (L['owning'] == 0) & (L['wire'] <= LR['own_wire'])
-  for i0, i1 in runs(legacy(Ln) & ~legacy(Lf) & recent):
-    if tl[i1 - 1] - tl[i0] >= LR['own_s']:
-      out.append(_ev('R10', span, tl[i0], vv[i0], f'stopping wire <= -1.0 without service ownership for {tl[i1 - 1] - tl[i0]:.2f} s after a ' +
-                     'line episode (OFF not)', Ln['wire'][i0:i1].min()))
-  drv = (inp['gas'] > 0) | (inp['brake'] > 0) | (inp['act'] == 0)
-
-  def chatter(L):   # StopReq clear -> set at rest within 1 s (PLAN 82, sim.gates.chatter at the drive's 0.1 m/s rest), no driver near
-    return [a for a, b in SG.chatter(dict(stopreq=L['stopreq'], t=tl, v_true=vv), 0, len(tl), rest_v=0.1)
-            if not drv[_i(tl, a - 0.5):_i(tl, b + 0.5) + 1].any()]
-  off_ch = chatter(Lf)
-  for x in chatter(Ln):
-    if not any(abs(x - y) <= 0.1 for y in off_ch):
-      out.append(_ev('R10', span, x, 0.0, 'StopReq clear -> set at rest within 1 s (OFF not)', 1.0))
-  hold = np.isin(Ln['phase'], (3, 4))
-  for i0, i1 in runs(hold & (vv < 0.1) & (Ln['lcs'] == LCS['pid']) & ~(np.isin(Lf['phase'], (3, 4)) & (Lf['lcs'] == LCS['pid']))):
-    if tl[i1 - 1] - tl[i0] > 0.2:
-      out.append(_ev('R10', span, tl[i0], vv[i0], f'service hold at rest in pid for {tl[i1 - 1] - tl[i0]:.2f} s (OFF not)', tl[i1 - 1] - tl[i0]))
-  for i0, _ in runs(hold & (Ln['lcs'] == LCS['starting']) & ~(np.isin(Lf['phase'], (3, 4)) & (Lf['lcs'] == LCS['starting']))):
-    out.append(_ev('R10', span, tl[i0], vv[i0], "'starting' under a hold (OFF not)", 1.0))
-  return out
-
-
-def entry_bite(L, tl, a, b):
-  """Service entry bite of one arm: min command in the 0.6 s after the last INACTIVE -> active phase change in [a, b] minus the
-  command before it."""
-  ph = L['phase']
-  k = np.flatnonzero((ph[1:] != 0) & (ph[:-1] == 0) & (tl[1:] > a) & (tl[1:] <= b)) + 1
-  if not len(k):
-    return None
-  e = int(k[-1])
-  return round(float(L['wire'][e:_i(tl, tl[e] + 0.6) + 1].min() - L['wire'][e - 1]), 3)
-
-
-def line_stop(st, Pn, Pf, Ln, Lf, inp, R):
-  """Per-stop trial activity (for Radek's ratings) and R5-R8 / H5 on one stop. st: the report's stop dict (logged metrics)."""
-  tws, span = st['t_ws'], st.get('span')
-  t, tl = Pn['t'], Ln['t']
-  act, armed, bind = line_state(Pn)
-  kp = (t >= tws - LR['approach_s']) & (t <= tws + 0.5)
-  kl = (tl >= tws - LR['approach_s']) & (tl <= tws + 1.0)
-  dw = Ln['wire'] - Lf['wire']
-  extra = Pf['at'] - Pn['at']
-  line = bool(np.any(act & kp) and np.max(np.where(kp, extra, 0.0)) > 0.01)
-  band = bool(np.any(Ln['band'][kl] > 0))
-  ka = np.flatnonzero(armed & kp)
-  row = dict(id=st['id'], span=span, kind=st['kind'], line=line, band=band, acted=line or band,
-             line_t=round(float(t[ka[0]]), 2) if len(ka) else None, line_v=round(float(Pn['v'][ka[0]]), 2) if len(ka) else None,
-             line_gap=round(float(Pn['d'][ka[0]]), 2) if len(ka) else None,
-             line_s=round(float(np.sum(armed[kp]) * 0.05), 2), plan_extra=round(float(np.max(np.where(kp, extra, 0.0))), 3),
-             wire_deeper=round(float(max(0.0, -dw[kl].min())), 3) if kl.any() else 0.0,
-             wire_shallower=round(float(max(0.0, dw[kl].max())), 3) if kl.any() else 0.0,
-             bite_on=entry_bite(Ln, tl, tws - LR['approach_s'], tws), bite_off=entry_bite(Lf, tl, tws - LR['approach_s'], tws), rules=[])
-  # Landing (open loop: the logged motion is the same in both arms). The LOGGED landing and the LOGGED command stand for the flag-on
-  # world -- exact on a live drive; on a counterfactual drive this is the 'as if live' reading -- and the flag-off value is the
-  # logged one minus the trial's command effect dw = on - off: the travel difference x_on - x_off of its double integral up to the
-  # wheel stop (dx; its size is an open-loop upper bound, its sign attributes the landing), the stop-level difference over the last
-  # 0.5 s (da). Closer landings use the larger of the full-approach and the in-band travel difference (from the flag-on service
-  # entry: upstream line braking would otherwise mask a band profile that brakes less in the band).
-  k_ws = _i(tl, tws)
-  ent = np.flatnonzero((Ln['phase'][1:] != 0) & (Ln['phase'][:-1] == 0) & (tl[1:] > tws - LR['approach_s']) & (tl[1:] <= tws))
-  t_in = float(tl[ent[-1] + 1]) if len(ent) else None
-
-  def travel(a):
-    idx = np.flatnonzero((tl >= a) & (tl <= tws))
-    if len(idx) < 2:
-      return 0.0
-    dtt = np.diff(tl[idx], prepend=tl[idx[0]])
-    return float(np.sum(np.cumsum(dw[idx] * dtt) * dtt))
-  dx = travel(tws - LR['approach_s'])
-  dx_close = max(dx, travel(t_in)) if t_in is not None else dx
-  da = float(np.mean(dw[_i(tl, tws - 0.5):k_ws + 1]))
-  rec = inp['rec']
-  ws = float(inp['gap'][k_ws]) if inp['lead'][k_ws] else None
-  r2 = lambda x: None if x is None else round(float(x), 2)  # noqa: E731
-  rest, mg, a_stop = st.get('rest'), st.get('min_gap'), st.get('a_stop')
-  row.update(dx=round(dx, 2), dx_close=round(dx_close, 2), rest_on=rest, rest_off=r2(None if rest is None else max(rest + dx_close, 0.0)),
-             ws_on=r2(ws), ws_off=r2(None if ws is None else max(ws + dx, 0.0)), a_on=a_stop, a_off=None if a_stop is None else round(a_stop - da, 3),
-             wire_stop_on=round(float(rec[k_ws]), 3), wire_stop_off=round(float(rec[k_ws] - dw[k_ws]), 3))
-  ev = []
-  w = LR['worse_m']
-  if row['acted'] and st['kind'] == 'stop':
-    if rest is not None and rest < LR['rest'] and dx_close > w:
-      ev.append(_ev('R5', span, tws, 0.0, f"rest {rest:.2f} m < 3.5 (OFF {row['rest_off']:.2f})", rest))
-    if mg is not None and mg < LR['min_gap'] and dx_close > w:
-      ev.append(_ev('R5', span, tws, 0.0, f'min gap {mg:.2f} m < 3.2 (OFF {mg + dx_close:.2f})', mg))
-    if ws is not None and ws > LR['ws_gap'] and dx < -w:
-      ev.append(_ev('R5', span, tws, 0.0, f"wheel-stop gap {ws:.2f} m > 6 (OFF {row['ws_off']:.2f})", ws))
-  if st['kind'] == 'stop':
-    if a_stop is not None and a_stop <= LR['a_stop'] and da < -LR['worse_a']:
-      ev.append(_ev('R6', span, tws, 0.0, f"a_stop {a_stop:.2f} (OFF {row['a_off']:.2f})" + (' band-latched' if band else ''), a_stop))
-    cap = float(rec[_i(tl, tws - 3.0):k_ws + 1].min())
-    if (row['wire_stop_on'] <= LR['a_stop'] and cap < LR['capture'] and row['wire_stop_on'] < row['wire_stop_off'] - LR['worse_a']
-            and not any(e['rule'] == 'R6' for e in ev)):
-      ev.append(_ev('R6', span, tws, 0.0, f"stop wire {row['wire_stop_on']:.2f} after a capture {cap:.2f} (OFF {row['wire_stop_off']:.2f})"
-                    + (' band-latched' if band else ''), row['wire_stop_on']))
-  if row['acted']:
-    k10 = np.flatnonzero((tl >= tws - 10.0) & (tl <= tws))
-    if len(k10) > 1:
-      crawl = (inp['v'][k10] >= LR['crawl_lo']) & (inp['v'][k10] <= LR['crawl_hi'])
-      dtt = np.diff(tl[k10], prepend=tl[k10[0]])
-      if float(np.sum(dtt[crawl])) > LR['crawl_s']:
-        c0 = k10[np.flatnonzero(crawl)[0]]
-
-        def deepen(x):
-          return float(np.max(np.maximum.accumulate(x) - x)) if len(x) else 0.0
-        g_on, g_off = deepen(rec[c0:k_ws]), deepen(rec[c0:k_ws] - dw[c0:k_ws])   # the hold build at the wheel stop excluded
-        if g_on >= LR['crawl_deepen'] and g_on > g_off + LR['worse_a']:
-          ev.append(_ev('R7', span, tws, 0.0, f'crawl {np.sum(dtt[crawl]):.1f} s at 0.02-0.2 m/s then a wire deepening {g_on:.2f} (OFF {g_off:.2f})', g_on))
-    cc = R.get('cc')
-    grade = None
-    if cc is not None and len(cc):
-      c0, c1 = rng(cc, tws - 2.0, tws)
-      p = cc[c0:c1, 4]
-      p = p[np.isfinite(p)]
-      grade = round(float(100.0 * np.tan(np.mean(p))), 1) if len(p) else None
-    row['grade'] = grade
-    if grade is not None and grade <= LR['downhill'] and st['kind'] == 'stop':
-      if rest is not None and rest < LR['downhill_rest'] and dx_close > w:
-        ev.append(_ev('R8', span, tws, 0.0, f"downhill {grade} %: rest {rest:.2f} m < 3.8 (OFF {row['rest_off']:.2f})", rest))
-      hk = np.flatnonzero((tl > tws) & (Ln['phase'] == 4))
-      if len(hk) > 1:
-        mv = float(np.sum(inp['v'][hk[1:]] * np.diff(tl[hk])))
-        if mv > LR['hold_move'] and float(np.mean(dw[hk])) > LR['worse_a']:
-          ev.append(_ev('R8', span, tws, 0.0, f'downhill {grade} %: {mv:.2f} m in HOLD with a hold {np.mean(dw[hk]):.2f} shallower than OFF', mv))
-  # H5: gap at first motion (the first command to move: wire > 0 with StopReq clear) vs OFF, before the driver's gas
-  if st['kind'] == 'stop':
-    ka5 = tl > tws + 0.3
-    gas = np.flatnonzero(ka5 & (inp['gas'] > 0))
-    t_gas = float(tl[gas[0]]) if len(gas) else np.inf
-    s = np.r_[0.0, np.cumsum(inp['v'][1:] * np.diff(tl))]
-    gap_cf = inp['gap'] + (s - s[k_ws])   # the gap if the car had stayed at its rest position
-    k_rest = _i(tl, tws + 0.3)
-
-    def go(L):
-      k = np.flatnonzero(ka5 & (L['wire'] > 0.0) & (L['stopreq'] == 0) & (tl < t_gas))
-      return int(k[0]) if len(k) else None
-
-    def false_go(k):
-      return bool(inp['lead'][k] and inp['vl'][k] < LR['out_v'] and gap_cf[k] < gap_cf[k_rest] + LR['moved'])
-    g_on, g_off = go(Ln), go(Lf)
-    row.update(go_on=None if g_on is None else round(float(tl[g_on]), 2), go_off=None if g_off is None else round(float(tl[g_off]), 2),
-               h5_dgap=None if g_on is None or g_off is None else round(float(gap_cf[g_on] - gap_cf[g_off]), 2))
-    lead_gone = g_off is not None and (not inp['lead'][g_off] or gap_cf[g_off] > gap_cf[k_rest] + LR['moved'] or inp['vl'][g_off] >= LR['out_v'])
-    if g_on is None and g_off is not None and lead_gone:
-      ev.append(_ev('H5', span, tl[g_off], 0.0, f'no launch command where OFF launches at {tl[g_off]:.2f} (gap {gap_cf[g_off]:.2f} m)'
-                    + (f'; the driver launched at {t_gas:.2f}' if np.isfinite(t_gas) else ''), gap_cf[g_off]))
-    elif row['h5_dgap'] is not None and row['h5_dgap'] > LR['h5_gap']:
-      ev.append(_ev('H5', span, tl[g_on], 0.0, f"gap at first motion {gap_cf[g_on]:.2f} m, {row['h5_dgap']:+.2f} m vs OFF", row['h5_dgap']))
-    if g_on is not None and false_go(g_on) and not (g_off is not None and false_go(g_off) and abs(tl[g_off] - tl[g_on]) <= 0.3):
-      ev.append(_ev('H5', span, tl[g_on], 0.0, f'false launch: move command toward a stopped lead (gap {gap_cf[g_on]:.2f} m)', gap_cf[g_on]))
-  row['rules'] = sorted({e['rule'] for e in ev})
-  return row, ev
-
-
-def line_decide(events):
-  """The trial's revert decision from all events of a drive: [(rule, evidence events)]."""
-  by = defaultdict(list)
-  for e in events:
-    by[e['rule']].append(e)
-  trips = []
-  for r, (_, need) in LINE_RULES.items():
-    e = by.get(r, [])
-    if r == 'R4':
-      big = [x for x in e if x['value'] >= LR['pump']]
-      if len(big) >= need or any(x['value'] >= LR['pump_any'] for x in e):
-        trips.append((r, big))
-    elif need and len(e) >= need:
-      trips.append((r, e))
-  return trips
 
 
 def trial_e3(flag, T, base, live, fv, spans, drive, log):
@@ -1542,47 +1179,6 @@ def trial_e3(flag, T, base, live, fv, spans, drive, log):
   if not live:
     tr['off_equals_drive'] = bool(same_as_drive) and not tr['spans_failed']
   tr['revert'] = [f"REVERT: {flag} = False" for c_ in tr['checks'] if c_['violations']][:1] if live else []
-  tr['verdict'] = 'REVERT' if tr['revert'] else 'INCOMPLETE' if tr['spans_failed'] else 'PASS'   # unchecked spans are never a PASS
-  return tr
-
-
-def trial_line(flag, T, base, live, fv, spans, stops, drive, R, log):
-  """SANTA_FE_STOP_LINE: planner lockstep flag on and off; the arm that drove (live: on, else: off) replays the logged plan, the
-  other one the logged plan + its planner delta. Rules relative to the flag-off arm; per-stop line/band activity."""
-  ref, oth = ((base, {}), (base, {flag: False})) if live else ((base, {flag: False}), (base, {flag: True}))
-  ref_key = cache_key(*ref)
-  p_ref = run_arm(*ref, spans, log, kind='planner')
-  p_oth = run_arm(*oth, spans, log, kind='planner')
-  l_ref = drive if live else run_arm(*ref, spans, log)
-  l_oth = run_arm(*oth, spans, log, kind='delta', ref_key=ref_key)
-  tr = dict(flag=flag, name=T['name'], in_build=fv, mode='live' if live else 'counterfactual', base=base[:10], ref_arm=ref_key,
-            events=[], stops=[], spans_failed=[], plan_fidelity=[])
-  for s in spans:
-    pr, po, lr, lx = (x.get(s['span']) for x in (p_ref, p_oth, l_ref, l_oth))
-    bad = [x for x in (pr, po, lr, lx) if not isinstance(x, dict)]
-    if bad:
-      tr['spans_failed'].append((s['span'], str(bad[0])))
-      continue
-    b = pick_bound(pr, s['lo'])
-    Pr, Po = dict(pr[b]), dict(po[b])
-    if not np.array_equal(Pr['ns'], Po['ns']):
-      tr['spans_failed'].append((s['span'], 'planner ticks differ between the arms'))
-      continue
-    Pr['t'] = Po['t'] = (Pr['ns'] - pr['origin_ns']) * 1e-9
-    tr['plan_fidelity'].append(dict(plan_fidelity(Pr, s['lo']), span=s['span'], bound_ms=b, delta_frames_matched=int(lx['matched']),
-                                    frames=len(lx['t'])))
-    Pn, Pf, Ln, Lf = (Pr, Po, lr, lx) if live else (Po, Pr, lx, lr)
-    inp = DR.inputs(DR.frames_for(s))
-    tr['events'] += line_span_events(Pn, Pf, Ln, Lf, inp, s['span'])
-    for st in stops:
-      if st.get('span') == s['span']:
-        row, ev = line_stop(dict(st['m'], id=st['id'], span=s['span']), Pn, Pf, Ln, Lf, inp, R)
-        tr['stops'].append(row)
-        tr['events'] += ev
-  tr['events'].sort(key=lambda e: (e['rule'], e['t']))
-  trips = line_decide(tr['events'])
-  tr['trips'] = [dict(rule=r, why=LINE_RULES[r][0], evidence=e[:10]) for r, e in trips]
-  tr['revert'] = [f'REVERT: {flag} = False'] if live and trips else []
   tr['verdict'] = 'REVERT' if tr['revert'] else 'INCOMPLETE' if tr['spans_failed'] else 'PASS'   # unchecked spans are never a PASS
   return tr
 
@@ -2857,9 +2453,7 @@ def report_route(route, log=print):
         continue
       if base[:10] not in rep['unpinned']:
         rep['unpinned'][base[:10]] = DR.snapshot(base, {})[2]
-      if flag == 'SANTA_FE_STOP_LINE':
-        trials[flag] = trial_line(flag, T, base, live, fv, spans, stops, arms['drive'], R, log)
-      elif 'flags' in T:
+      if 'flags' in T:
         trials[flag] = trial_bundle(flag, T, base, live, fv, spans, arms['drive'], R, log)
       elif flag == 'GAP_AWARE_TERMINAL':
         trials[flag] = trial_gap(flag, T, base, live, fv, spans, stops, arms['drive'], R, log)
@@ -2895,13 +2489,6 @@ def report_route(route, log=print):
   for tr in trials.values():
     if tr['mode'] == 'skipped':
       tparts.append(f"{tr['name']}: {tr['note']}")
-    elif tr['name'] == 'LINE':
-      acted = sum(r['acted'] for r in tr['stops'])
-      tripped = ','.join(t_['rule'] for t_ in tr['trips']) or 'none'
-      tparts.append(f"LINE live: {acted}/{len(tr['stops'])} stops line/band, " + (tr['revert'][0] if tr['revert'] else f"rules {tr['verdict']}")
-                    if tr['mode'] == 'live' else
-                    f"no LINE drive yet (counterfactual: {acted}/{len(tr['stops'])} stops line/band, rules that would trip: {tripped}"
-                    + ('; INCOMPLETE' if tr['spans_failed'] else '') + ')')
     elif tr['name'] == 'BUNDLE':
       cnt = ' '.join(f"{f} {sum(f in e['flags'] for e in tr['events'])}" for f in list(BUNDLE) + ['?'])
       dec = ', '.join(f'{d}-{f}' for f, d in tr['decision'].items() if d != 'PASS') or 'PASS'
@@ -2986,51 +2573,6 @@ def markdown_e3(rep, tr):
     L.append(f"- {e['t0']:.2f}-{e['t1']:.2f} ({e['frames']} frames) dwire {e['min_dwire']:+.3f}..{e['max_dwire']:+.3f} " +
              f"phase on {e['phase_on']} / off {e['phase_off']}, lcs on {e['lcs_on']} / off {e['lcs_off']}, StopReq on " +
              f"{e['stopreq_on']} / off {e['stopreq_off']}" + (' [re-hold]' if e['rehold'] else ''))
-  return L
-
-
-def markdown_line(rep, tr):
-  L = []
-  if tr['mode'] == 'live':
-    L.append(f"- LIVE in this build (flag-off reference: {tr['base']} with {tr['flag']} = False; the drive replays the logged plan, " +
-             "the flag-off arm the logged plan + its planner delta).")
-    L.append('- Revert rules (relative to the flag-off replay of this drive): ' + (f"**{tr['revert'][0]}**" if tr['revert'] else tr['verdict']))
-  else:
-    L.append(f"- no LINE drive yet: build {rep.get('commit')} " + ('has no ' + tr['flag'] + ' flag.' if tr['in_build'] is None
-                                                                  else f"has {tr['flag']} = False."))
-    L.append(f"- counterfactual: {tr['base']} flag on vs off as if the trial were live (the flag-off arm replays the logged plan, " +
-             "the flag-on arm the logged plan + its planner delta). Rules that would trip: " +
-             (', '.join(t['rule'] for t in tr['trips']) or 'none') + ('; INCOMPLETE (spans without a replay)' if tr['spans_failed'] else ''))
-  for t in tr['trips']:
-    L.append(f"  - {t['rule']} ({t['why']}):")
-    L += [f"    - {e['span']} {e['t']:.2f} v {fmt(e['v'])}: {e['what']}" for e in t['evidence']]
-  pf = tr['plan_fidelity']
-  if pf:
-    n = sum(x['ticks'] for x in pf)
-    bad = sum(x['over_005'] for x in pf)
-    L.append(f"- planner fidelity (reference arm vs the logged aTarget, engaged ticks in the spans): {bad}/{n} ticks > 0.05 " +
-             f"(worst {max((x['max'] or 0.0) for x in pf):.3f}; bound ms per span {[x['bound_ms'] for x in pf]}); delta frames matched " +
-             f"{sum(x['delta_frames_matched'] for x in pf)}/{sum(x['frames'] for x in pf)}")
-  if tr['spans_failed']:
-    L.append(f"- INCOMPLETE: spans without a replay (rules not checked; retried on the next run): {tr['spans_failed']}")
-  who = ' (the trial drove)' if tr['mode'] == 'live' else ' (as if live: this drive stands in for the flag-on world)'
-  L += ['', 'Per stop (for the ratings). Line, band, extra brake, entry bite and launch: replay arms, flag on / flag off. Rest, ' +
-        f'wheel-stop gap, a_stop and stop wire: on = LOGGED{who}, off = logged minus the trial\'s command effect (open loop: an ' +
-        'upper bound, gaps clipped at 0; only its sign and the 0.2 m / 0.05 thresholds enter the rules).', '',
-        '| stop | line (t, v, gap, armed s) | extra brake plan/wire | band | entry bite on/off | rest on/off | wheel-stop gap on/off ' +
-        '| a_stop on/off | wire@stop on/off | go on/off (dgap) | rules | rating |', '|---|---|---|---|---|---|---|---|---|---|---|---|']
-  for r in tr['stops']:
-    ln = f"{r['line_t']:.2f}, {r['line_v']}, {r['line_gap']}, {r['line_s']}" if r['line'] and r['line_t'] is not None else \
-      ('yes' if r['line'] else '-')
-    go = f"{fmt(r.get('go_on'))}/{fmt(r.get('go_off'))} ({fmt(r.get('h5_dgap'))})" if r['kind'] == 'stop' else 'rolling'
-    L.append(f"| {r['id']} | {ln} | {r['plan_extra']:.2f}/{r['wire_deeper']:.2f} | {'yes' if r['band'] else '-'} | " +
-             f"{fmt(r['bite_on'])}/{fmt(r['bite_off'])} | {fmt(r['rest_on'])}/{fmt(r['rest_off'])} | {fmt(r['ws_on'])}/{fmt(r['ws_off'])} | " +
-             f"{fmt(r['a_on'])}/{fmt(r['a_off'])} | {fmt(r['wire_stop_on'])}/{fmt(r['wire_stop_off'])} | {go} | " +
-             f"{', '.join(r['rules']) or '-'} | |")
-  if not tr['stops']:
-    L.append('| none | | | | | | | | | | | |')
-  L += ['', f"Rule events (all, incl. below the revert counts): {len(tr['events'])}", '']
-  L += [f"- {e['rule']} {e['span']} {e['t']:.2f} v {fmt(e['v'])}: {e['what']}" for e in tr['events'][:60]]
   return L
 
 
@@ -3120,8 +2662,6 @@ def markdown(rep):
       L.append(f"- no replay ({rep.get('replay') or 'n/a'})")
     elif tr['mode'] == 'skipped':
       L.append(f"- {tr['note']}")
-    elif tr['name'] == 'LINE':
-      L += markdown_line(rep, tr)
     elif tr['name'] == 'BUNDLE':
       L += markdown_bundle(rep, tr)
     elif tr['name'] == 'LAND':
