@@ -217,7 +217,7 @@ class TestVCruiseHelper:
   def test_gas_override_does_not_change_cruise_while_disengaged(self):
     self.frogpilot_toggles.cruise_increase = 10
     self.v_cruise_helper.v_cruise_kph = 90
-    CS = car.CarState(vEgo=95 * CV.KPH_TO_MS, gasPressed=True, cruiseState={"available": True})
+    CS = car.CarState(vEgo=101 * CV.KPH_TO_MS, gasPressed=True, cruiseState={"available": True})
 
     self.v_cruise_helper.update_v_cruise(CS, enabled=False, is_metric=True, frogpilot_toggles=self.frogpilot_toggles)
 

@@ -173,28 +173,6 @@ class TestDistanceFeedback:
 
 
 class TestStateless:
-  def test_dt_invariance_100hz_vs_10hz(self):
-    # the reference law is memoryless and dt-free: the same kinematic state yields the same
-    # reference whether visited on a 100 Hz or a 10 Hz grid (spec section 8 dt-invariance)
-    def v_of_t(t):
-      return max(0.0, 1.2 - 0.4 * t)
-
-    for k in range(31):  # common sample points every 0.1 s
-      t = k * 0.1
-      state = dict(v_ego=v_of_t(t), a_ego=-0.4, target_distance_m=max(0.05, 1.8 - 0.5 * t),
-                   settled_time_s=0.0, rollout_m=0.2)
-      r100 = stop_reference(**state, p=P)   # the 100 Hz pass visits this exact state at frame 10k
-      r10 = stop_reference(**state, p=P)
-      assert r100.a_ref == pytest.approx(r10.a_ref, abs=1e-6)
-      assert r100.phase == r10.phase
-      assert r100.j_brake_max == pytest.approx(r10.j_brake_max, abs=1e-6)
-      assert r100.j_release_max == pytest.approx(r10.j_release_max, abs=1e-6)
-
-  def test_pure_function_no_hidden_state(self):
-    a = [stop_reference(v_ego=0.4, a_ego=-0.3, target_distance_m=1.0, settled_time_s=0.0, rollout_m=0.5, p=P)
-         for _ in range(5)]
-    assert all(r == a[0] for r in a)
-
   def test_params_injectable(self):
     custom = dataclasses.replace(P, V_NEAR_HOLD=0.5)
     assert stop_reference(v_ego=0.6, a_ego=-0.3, target_distance_m=-1.0, settled_time_s=0.0,

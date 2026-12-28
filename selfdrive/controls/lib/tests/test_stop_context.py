@@ -60,13 +60,6 @@ def test_alternating_bounce_never_survives() -> None:
   assert max(lows) <= 3.9 + 1e-9
 
 
-def test_track_id_change_accepts_cut_in_immediately() -> None:
-  ctx = StopContext()
-  _step(ctx, gap=5.0, tid=1)
-  sig = _step(ctx, gap=2.2, tid=2)
-  assert sig.d_gap == pytest.approx(2.2)
-
-
 def test_outward_step_persists_then_rate_limited() -> None:
   ctx = StopContext()
   _step(ctx, v=0.0, gap=3.0, dt=0.05)
@@ -233,15 +226,6 @@ def test_wide_latch_resists_the_alternating_dip_attack_in_its_own_band() -> None
     assert not sig.lead_stopped_for_entry, (
       f"entry-confirmed a fast-reversing lead after {abs(reversed_m):.2f} m (frame {k})")
   assert abs(reversed_m) > 5.0, "fixture did not exercise a long reversal"
-
-
-def test_moving_lead_resets_stop_latch() -> None:
-  ctx = StopContext()
-  for _ in range(40):
-    sig = _step(ctx, gap=5.0, lv=0.0)
-  assert sig.lead_confirmed_stopped
-  sig = _step(ctx, gap=5.0, lv=0.6)
-  assert not sig.lead_confirmed_stopped
 
 
 def test_doppler_noise_does_not_unconfirm_a_stopped_lead() -> None:

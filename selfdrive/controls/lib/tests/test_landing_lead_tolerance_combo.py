@@ -1,6 +1,6 @@
 """The DELIVERED_LANDING and LANDING_LEAD_TOLERANCE suites re-run with the tolerance on, in every GAP_AWARE_TERMINAL x ENTRY_COMFORT_CAP
 combination (the car's live flags). With the strict latch confirmed the tolerance is never consulted, so the landing suite must pass
-unchanged. The two landing tests that build the guard with test_stopping_stage1.arm() are skipped with GAT on (test_gap_aware_landing_combo.py)."""
+unchanged. The two landing tests that build the guard with test_stopping_stage1.arm() are skipped with GAT on."""
 import pytest
 
 from openpilot.selfdrive.controls.lib import stopping_flags

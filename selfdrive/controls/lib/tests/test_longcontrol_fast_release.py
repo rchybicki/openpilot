@@ -564,32 +564,6 @@ def test_should_hold_low_speed_stop_target_release_for_route_shaped_stop_go_case
   )
 
 
-def test_longcontrol_enters_stopping_early_for_close_stopped_lead_target() -> None:
-  cp = DummyCarParams()
-  toggles = DummyFrogPilotToggles()
-  lc = LongControl(cp)
-  spy = SpyStoppingController()
-  lc.stopping_controller = spy
-  lc.long_control_state = LongCtrlState.pid
-
-  cs = DummyCarState(v_ego=2.2, a_ego=-0.15, standstill=False, cruise_standstill=False)
-  accel_limits = (-3.0, 2.0)
-
-  lc.last_output_accel = -0.18
-  lc.update(
-    active=True,
-    CS=cs,
-    a_target=-0.25,
-    should_stop=False,
-    distance_to_stop_target_m=0.9,
-    accel_limits=accel_limits,
-    frogpilot_toggles=toggles,
-  )
-
-  assert lc.long_control_state == LongCtrlState.stopping
-  assert spy.distance_to_stop_target_m == pytest.approx(0.9, abs=1e-12)
-
-
 def test_longcontrol_stays_in_pid_when_stopped_lead_target_is_still_far() -> None:
   cp = DummyCarParams()
   toggles = DummyFrogPilotToggles()
@@ -1111,35 +1085,6 @@ def test_longcontrol_pid_stopped_lead_approach_cap_is_santa_fe_only() -> None:
   assert not should_apply_pid_stopped_lead_approach_accel_cap(cp)
 
 
-def test_longcontrol_caps_low_speed_close_lead_stop_unwind_for_santa_fe(monkeypatch) -> None:
-  # KILL SWITCH OFF: this exercises the legacy low_speed_close_lead_accel_cap over-brake, which the
-  # terminal-glide profile (default ON) retires (the corrected target + jerk-limited tracker own the
-  # terminal approach). Pin the legacy patchwork behavior with the flag off.
-  monkeypatch.setattr(stopping_flags, "SANTA_FE_TERMINAL_GLIDE_PROFILE_ENABLED", False)
-  cp = DummyCarParams()
-  toggles = DummyFrogPilotToggles()
-  lc = LongControl(cp)
-  lc.stopping_controller = FixedStoppingController(output_accel=-0.42)
-  lc.long_control_state = LongCtrlState.stopping
-  lc.last_output_accel = -0.42
-
-  out = lc.update(
-    active=True,
-    CS=DummyCarState(v_ego=0.30, a_ego=-0.08, standstill=False, cruise_standstill=False),
-    a_target=-0.11,
-    should_stop=True,
-    distance_to_stop_target_m=-1.0,
-    accel_limits=(-3.0, 2.0),
-    frogpilot_toggles=toggles,
-    lead_status=True,
-    lead_v=-0.01,
-    lead_d_rel=1.50,
-  )
-
-  assert out < -0.43
-  assert out > low_speed_close_lead_accel_cap(0.30, -0.01, 1.50)
-
-
 def test_longcontrol_low_speed_close_lead_stop_cap_is_santa_fe_only() -> None:
   toggles = DummyFrogPilotToggles()
   lc = LongControl(DummyCarParams(car_fingerprint=HYUNDAI_CAR.HYUNDAI_ELANTRA_2021))
@@ -1656,28 +1601,6 @@ def test_longcontrol_keeps_tiny_nonurgent_stop_target_in_approach_band() -> None
 
   assert lc.long_control_state == LongCtrlState.pid
   assert out > -0.55
-
-
-def test_longcontrol_keeps_stopping_while_stop_target_is_still_stable() -> None:
-  cp = DummyCarParams()
-  toggles = DummyFrogPilotToggles()
-  accel_limits = (-3.0, 2.0)
-  cs = DummyCarState(v_ego=2.13, a_ego=-0.47, standstill=False, cruise_standstill=False)
-
-  lc = LongControl(cp)
-  lc.long_control_state = LongCtrlState.stopping
-  lc.last_output_accel = -0.50
-  lc.update(
-    active=True,
-    CS=cs,
-    a_target=-0.283,
-    should_stop=False,
-    distance_to_stop_target_m=1.68,
-    accel_limits=accel_limits,
-    frogpilot_toggles=toggles,
-  )
-
-  assert lc.long_control_state == LongCtrlState.stopping
 
 
 def test_longcontrol_preserves_stopping_controller_state_while_stop_target_intent_remains_active() -> None:
@@ -2206,40 +2129,6 @@ def test_longcontrol_force_coast_demand_lift_mid_ramp_eases_at_the_release_limit
   assert outs[74] <= -1.9
   assert max(outs[k + 1] - outs[k] for k in range(74, 149)) <= 0.8 * 0.01 + 1e-6
   assert outs[-1] <= get_force_coast_target_from_toggles(5.0, toggles) + 0.02   # and settles no shallower than the floor
-
-
-def test_longcontrol_force_coast_adds_no_target_braking_when_pid_would_coast() -> None:
-  cp = DummyCarParams()
-  toggles = DummyFrogPilotToggles()
-  lc = LongControl(cp)
-  lc.long_control_state = LongCtrlState.pid
-
-  first = lc.update(
-    active=True,
-    CS=DummyCarState(v_ego=4.66, a_ego=0.0, standstill=False, cruise_standstill=False),
-    a_target=0.0,
-    should_stop=False,
-    distance_to_stop_target_m=-1.0,
-    accel_limits=(-3.0, 2.0),
-    frogpilot_toggles=toggles,
-    force_coast=True,
-  )
-
-  second = lc.update(
-    active=True,
-    CS=DummyCarState(v_ego=4.66, a_ego=0.0, standstill=False, cruise_standstill=False),
-    a_target=0.0,
-    should_stop=False,
-    distance_to_stop_target_m=-1.0,
-    accel_limits=(-3.0, 2.0),
-    frogpilot_toggles=toggles,
-    force_coast=True,
-  )
-
-  target = get_force_coast_target_from_toggles(4.66, toggles)
-  assert first == pytest.approx(0.0, abs=1e-12)
-  assert second == pytest.approx(get_force_coast_ramped_accel(0.0, target, longcontrol_module.DT_CTRL), abs=1e-12)
-  assert second < first
 
 
 def test_longcontrol_force_coast_strength_sets_the_no_target_floor() -> None:

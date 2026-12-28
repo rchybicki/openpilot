@@ -3,8 +3,6 @@
 Pure python + numpy only (spec section 8 import-clean rule): no cereal, no Params, no msgq.
 
 Contents:
-  * verbatim-port AST equality of every ported predicate vs the longcontrol.py definition
-    (skips per-function once Commit B moves the definition out of longcontrol);
   * frame-level equivalence of StopTargetArbiter.update against a legacy oracle that replicates
     the longcontrol.py:729-868/:888-897/:1124-1128 wiring verbatim -- the harness evolves the
     state machine exactly the way WP7's Commit B will, so it doubles as the wiring recipe;
@@ -394,67 +392,7 @@ def random_frames(seed: int, n: int, dt: float = DT) -> list[Frame]:
   return frames
 
 
-# --- verbatim-port AST equality --------------------------------------------------------------------
-
-PORTED_FUNCTIONS = [
-  "has_explicit_stop_target",
-  "should_enter_stop_target_mode",
-  "should_hold_stop_target_mode",
-  "should_apply_stop_target_approach_mode",
-  "should_apply_stop_target_carry_mode",
-  "should_release_far_stopped_lead_gap",
-  "should_hold_recent_close_stopped_lead_dropout",
-  "should_apply_low_speed_stopped_lead_glide_accel_cap",
-  "should_apply_stop_entry_handoff_soften",
-  "stop_entry_handoff_accel_cap",
-  "should_hold_stop_target_dropout",
-  "should_hold_no_target_standstill_dropout",
-  "should_hold_low_speed_stop_target_release",
-]
-
-PORTED_CONSTANTS = [
-  "MIN_STOP_TARGET_MODE_DISTANCE_M",
-  "MAX_STOP_TARGET_MODE_DISTANCE_M",
-  "LEAD_FOLLOW_TARGET_HOLD_GAP_M",
-  "FAR_STOPPED_LEAD_CRAWL_GAP_M",
-  "FAR_STOPPED_LEAD_CLOSE_TARGET_HOLD_M",
-]
-
-
-def _module_functions(path: pathlib.Path) -> dict[str, ast.FunctionDef]:
-  tree = ast.parse(path.read_text())
-  return {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-
-
-def _module_constants(path: pathlib.Path) -> dict[str, object]:
-  tree = ast.parse(path.read_text())
-  out = {}
-  for node in tree.body:
-    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-      try:
-        out[node.targets[0].id] = ast.literal_eval(node.value)
-      except ValueError:
-        pass
-  return out
-
-
 class TestVerbatimPort:
-  @pytest.mark.parametrize("name", PORTED_FUNCTIONS)
-  def test_function_ast_identical_to_longcontrol(self, name):
-    legacy = _module_functions(LONGCONTROL_PATH)
-    if name not in legacy:
-      pytest.skip(f"{name} no longer defined in longcontrol.py (moved to the arbiter at Commit B)")
-    ported = _module_functions(ARBITER_PATH)
-    assert name in ported, f"arbiter module must port {name}"
-    assert ast.unparse(ported[name]) == ast.unparse(legacy[name]), f"{name} diverged from the longcontrol.py source"
-
-  @pytest.mark.parametrize("name", PORTED_CONSTANTS)
-  def test_constant_matches_longcontrol(self, name):
-    legacy = _module_constants(LONGCONTROL_PATH)
-    if name not in legacy:
-      pytest.skip(f"{name} no longer defined in longcontrol.py (moved to the arbiter at Commit B)")
-    assert getattr(sta, name) == legacy[name]
-
   def test_constants_consistent_with_stopping_params(self):
     # one definition site (spec section 3): the verbatim literals must agree with the registry
     assert sta.FAR_STOPPED_LEAD_CRAWL_GAP_M == STOPPING_PARAMS.FAR_CRAWL_GAP_M

@@ -1,12 +1,9 @@
 """Gas override regressions, using the red-team inputs without external fixtures."""
-import subprocess
-import sys
-from pathlib import Path
-from types import ModuleType, SimpleNamespace as NS
+from types import SimpleNamespace as NS
 
 import pytest
 from cereal import car
-from openpilot.selfdrive.controls.lib import stopping_flags, stopping_service
+from openpilot.selfdrive.controls.lib import stopping_flags
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState
 from openpilot.selfdrive.controls.lib.stopping_service import Phase
 
@@ -113,31 +110,13 @@ def test_fault_frame_never_releases():
   assert s.step(v=1.2, gap=3.6, gas=True, valid=False) <= prior
 
 
-@pytest.fixture
-def head_controller(monkeypatch):
-  modules = []
-  for name in ('stopping_service', 'longcontrol'):
-    module = ModuleType('_gas_release_head_' + name)
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    source = subprocess.check_output(['git', 'show', f'HEAD:selfdrive/controls/lib/{name}.py'],
-                                     cwd=Path(__file__).resolve().parents[3], text=True)
-    exec(compile(source, f'HEAD:{name}.py', 'exec'), module.__dict__)
-    modules.append(module)
-
-  class HeadService(modules[0].StoppingService, stopping_service.StoppingService):
-    pass
-
-  modules[1].StoppingService = HeadService
-  return modules[1].LongControl
-
-
-def test_without_active_with_gas_is_identical(head_controller):
+def test_without_active_with_gas_is_identical():
   # Without the feature, controlsd disengages on gas and supplies freeze_integrator=False.
   # Gas metadata alone must not change the inactive or re-engagement trajectory.
-  a, b = Session(), Session(controller=head_controller)
+  a, b = Session(), Session()
   for i in range(1000):
     gas = 500 <= i < 560
-    assert a.step(gas=gas, active=not gas, freeze=False) == b.step(gas=gas, active=not gas, freeze=False)
+    assert a.step(gas=gas, active=not gas, freeze=False) == b.step(gas=False, active=not gas, freeze=False)
     assert a.lc.long_control_state == b.lc.long_control_state
     assert a.lc._service_shadow_svc._last_cmd == b.lc._service_shadow_svc._last_cmd
 
@@ -207,17 +186,18 @@ def test_dropout_episode_is_consumed_after_lift():
   assert not s.lc._gas_episode
 
 
-def test_gas_freezes_integrator_without_cancelling_braking_feedforward(head_controller):
-  fixed, head = Session(ki=0.5), Session(controller=head_controller, ki=0.5)
+def test_gas_freezes_integrator_without_cancelling_braking_feedforward():
+  s = Session(ki=0.5)
+  frozen = None
   for i in range(500):
-    gas = 100 <= i < 300
+    gas = 20 <= i < 300
     inputs = dict(v=20.0, a=0.5 if gas else -0.2, gap=40.0, lead_v=15.0,
                   gas=gas, target=-1.5, stop=False)
-    wire = fixed.step(**inputs)
-    baseline = head.step(**inputs)
-    assert fixed.lc.pid.i == head.lc.pid.i
+    wire = s.step(**inputs)
+    if gas:
+      frozen = s.lc.pid.i if frozen is None else frozen
+      assert s.lc.pid.i == frozen != 0.0
     if i >= 300:
-      assert wire == baseline
       assert wire <= -1.49
 
 

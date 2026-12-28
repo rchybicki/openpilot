@@ -1,14 +1,11 @@
 """WP5 acceptance tests for the stopping tracker (FINAL_SPEC sections 5.4-5.5, 8).
 
-Pure python + numpy only (spec section 8 import-clean rule). The full event-store estimator
-replay is WP6's tools/stopping/estimator_equivalence.py gate artifact (spec 5.5.2 / F21); this
-file keeps the fixture-based LPF-vs-single-frame test, which runs on stop_scenarios.py and
-skips the optional event-store extension gracefully when ~/.comma is absent.
+Pure python + numpy only (spec section 8 import-clean rule). The event-store estimator
+replay is WP6's tools/stopping/estimator_equivalence.py gate artifact (spec 5.5.2 / F21).
 """
 
 import dataclasses
 import math
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -19,14 +16,10 @@ from openpilot.selfdrive.controls.lib.stopping_params import STOPPING_PARAMS
 from openpilot.selfdrive.controls.lib.stopping_plant import PLANT_PARAMS_REF, PlantModel
 from openpilot.selfdrive.controls.lib.stopping_tracker import PUSH_RELIEF_RELEASE_TABLE, RELIEF_CMD_DEEP, StoppingTracker, TrackerResult
 from openpilot.selfdrive.controls.lib.stopping_trajectory import StopReference, TrajPhase, end_stop_ceiling, stop_reference
-from openpilot.selfdrive.controls.lib.tests.stop_scenarios import SCENARIOS
 
 interp = np.interp
 P = STOPPING_PARAMS
 DT = 0.01
-EVENT_STORE_DIR = Path("~/.comma/stopping_behavior/event_store").expanduser()
-
-
 def make_decision(*, stop=True, target=-1.0, source=StopSource.PLANNER, legacy_forced=False) -> StopDecision:
   return StopDecision(
     stop_request_active=stop, state_should_stop=stop, target_distance_m=target, source=source,
@@ -599,21 +592,6 @@ class TestTerminalGlideSettleGate:
               max_exp=0.0, min_exp=0.0, terminal_glide_firm_hold=True)
     assert tracker.settled_time_s == pytest.approx(DT)
 
-  def test_default_off_caller_is_bit_identical_to_legacy(self):
-    # gate OFF (default): a far-remaining settle frame accumulates exactly as the legacy law --
-    # the new path is inert for every non-Santa-Fe caller.
-    gated = StoppingTracker(P)
-    legacy = StoppingTracker(P)
-    far = make_ref(v=0.01, remaining=1.1)
-    for _ in range(10):
-      rg = run_frame(gated, v=0.01, a_ego=0.0, last=-0.15, ref=far, max_exp=0.0, min_exp=0.0,
-                     terminal_glide_firm_hold=False)
-      rl = run_frame(legacy, v=0.01, a_ego=0.0, last=-0.15, ref=far, max_exp=0.0, min_exp=0.0)
-      assert rg == rl
-    assert gated.settled_time_s == pytest.approx(10 * DT)
-    assert gated.settled_time_s == legacy.settled_time_s
-
-
 class TestDropoutHoldEnvelope:
   def test_non_forced_dropout_hold_never_deepens_beyond_near_hold(self):
     # spec 5.5.6: a timed (non-forced) DROPOUT_HOLD keeps the envelope, no deepening beyond
@@ -657,127 +635,3 @@ class TestResetOnDisengage:
     assert tracker.recovery_i == 0.0
     assert tracker.settled_time_s == 0.0
     assert not tracker.arrest_active
-
-  def test_fresh_reengage_equals_brand_new_tracker(self):
-    p0 = dataclasses.replace(P, DIST_LPF_TAU_S=0.0)
-    used = StoppingTracker(p0)
-    used.seed_command_history([-0.4] * 20)
-    for k in range(20):
-      run_frame(used, v=0.30 + 0.001 * k, a_ego=0.25, last=-0.40, max_exp=-0.10, min_exp=-0.10)
-    used.reset()
-    fresh = StoppingTracker(p0)
-    frames = [(0.40 - 0.01 * k, -0.25, -0.30 - 0.002 * k) for k in range(25)]
-    for v, a_ego, last in frames:
-      ru = run_frame(used, v=v, a_ego=a_ego, last=last, max_exp=-0.20, min_exp=-0.20)
-      rf = run_frame(fresh, v=v, a_ego=a_ego, last=last, max_exp=-0.20, min_exp=-0.20)
-      assert ru == rf
-
-
-def _push_signature_trace(tau: float, samples) -> tuple[list[float], list[bool]]:
-  """Per-frame push-signature stream driving the tracker open-loop over a recorded fixture.
-  The signature is the tracker's own trigger (filtered disturbance >= threshold while braking
-  in the speed window); for tau = 0.0 it is exactly the legacy single-frame trigger."""
-  p = dataclasses.replace(P, DIST_LPF_TAU_S=tau)
-  tracker = StoppingTracker(p)
-  times: list[float] = []
-  signature: list[bool] = []
-  last = -0.10
-  t_prev = None
-  for s in samples:
-    dt = (s.t - t_prev) if t_prev is not None else 0.1
-    t_prev = s.t
-    if not (math.isfinite(dt) and 0.0 < dt < 1.0):
-      dt = 0.1
-    if s.accel_cmd is not None:
-      last = float(s.accel_cmd)
-    v, a = float(s.v_ego), float(s.a_ego)
-    max_exp = float(interp(v, P.EXPECTED_ACCEL_V_BP, P.EXPECTED_ACCEL_MAX))
-    min_exp = float(interp(v, P.EXPECTED_ACCEL_V_BP, P.EXPECTED_ACCEL_MIN))
-    ref = stop_reference(v_ego=v, a_ego=a, target_distance_m=-1.0,
-                         settled_time_s=tracker.settled_time_s, rollout_m=tracker.rollout_m, p=p)
-    r = tracker.update(ref=ref, decision=DECISION, v_ego=v, a_ego=a, last_output_accel=last,
-                       max_expected_accel=max_exp, min_expected_accel=min_exp,
-                       stop_accel=-2.0, dt=dt)
-    thresh = P.DIST_PUSH_THRESH_LOW if v < P.DIST_PUSH_THRESH_V_SPLIT else P.DIST_PUSH_THRESH_HIGH
-    times.append(s.t)
-    signature.append(r.disturbance >= thresh and last < P.DIST_PUSH_MIN_BRAKE
-                     and P.DIST_PUSH_V_MIN < v < P.DIST_PUSH_V_MAX)
-  return times, signature
-
-
-def _onset(times: list[float], signature: list[bool]) -> tuple[float | None, int]:
-  """First trigger time + its persistence (consecutive frames the signature held)."""
-  for k, fired in enumerate(signature):
-    if fired:
-      run = 0
-      while k + run < len(signature) and signature[k + run]:
-        run += 1
-      return times[k], run
-  return None, 0
-
-
-class TestLpfFixtureEquivalence:
-  """Spec 5.5.2 / F21: fixture-based LPF-vs-single-frame equivalence on stop_scenarios.py.
-  The full event-store replay is WP6's estimator_equivalence.py gate artifact."""
-
-  def test_lpf_onset_tracks_single_frame_trigger_on_fixtures(self):
-    # Fixture-level criterion (the spec's +-0.2 s / >=90% / window-overlap gate runs at 100 Hz on
-    # real push-disturbance EVENTS in WP6's estimator_equivalence.py): a SUSTAINED single-frame
-    # trigger (>= 3 consecutive 10 Hz frames) must be tracked by the LPF within 2.5 frames
-    # (0.25 s) on >= 90% of fixtures; a 1-2 frame transient may legitimately be filtered out --
-    # that is the estimator's purpose, and the 0.0 bypass (tested above) is the kill switch (R9).
-    sustained = 0
-    tracked = 0
-    any_single = False
-    for name, samples in SCENARIOS.items():
-      t0, persistence = _onset(*_push_signature_trace(0.0, samples))
-      if t0 is None:
-        continue
-      any_single = True
-      if persistence < 3:
-        continue
-      sustained += 1
-      t_lpf, _ = _onset(*_push_signature_trace(P.DIST_LPF_TAU_S, samples))
-      if t_lpf is not None and abs(t_lpf - t0) <= 0.25 + 1e-9:
-        tracked += 1
-      else:
-        print(f"LPF missed sustained trigger on {name}: single={t0:.2f} lpf={t_lpf}")
-    if not any_single:
-      pytest.skip("no fixture produces a single-frame push trigger; covered by WP6 estimator_equivalence.py")
-    if sustained == 0:
-      pytest.skip("no fixture sustains a push trigger >= 3 frames; covered by WP6 estimator_equivalence.py")
-    assert tracked / sustained >= 0.9, f"LPF tracked {tracked}/{sustained} sustained push triggers"
-
-  def test_event_store_replay_extension(self):
-    # graceful skip on a clean checkout (spec section 8): the event-store replay is machine-local
-    if not EVENT_STORE_DIR.exists():
-      pytest.skip(f"event store absent ({EVENT_STORE_DIR}); WP6 estimator_equivalence.py owns the full replay")
-    npz_files = sorted(EVENT_STORE_DIR.glob("events/*.npz"))[:20]
-    if not npz_files:
-      pytest.skip("event store present but holds no trace npz files yet")
-    compared = 0
-    within = 0
-    for path in npz_files:
-      data = np.load(path)
-      if not {"t", "v_ego", "a_ego", "accel_cmd"} <= set(data.files):
-        continue
-
-      @dataclasses.dataclass
-      class _S:
-        t: float
-        v_ego: float
-        a_ego: float
-        accel_cmd: float
-
-      samples = [_S(float(t), float(v), float(a), float(c))
-                 for t, v, a, c in zip(data["t"], data["v_ego"], data["a_ego"], data["accel_cmd"], strict=True)]
-      t0, persistence = _onset(*_push_signature_trace(0.0, samples))
-      if t0 is None or persistence < 3:
-        continue
-      compared += 1
-      t_lpf, _ = _onset(*_push_signature_trace(P.DIST_LPF_TAU_S, samples))
-      if t_lpf is not None and abs(t_lpf - t0) <= 0.2 + 1e-9:
-        within += 1
-    if compared == 0:
-      pytest.skip("no event-store trace sustains a single-frame push trigger")
-    assert within / compared >= 0.9

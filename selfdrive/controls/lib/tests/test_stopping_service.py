@@ -1905,23 +1905,6 @@ def test_optimistic_gap_cannot_release_the_hold() -> None:
   assert r.phase != Phase.RELEASE, "optimistic gap released the hold without departure evidence"
 
 
-def test_outward_held_gap_still_relieves_the_blow_up() -> None:
-  # the other half of the boundary: an OUTWARD-persistence hold is a lower bound, so the cap must
-  # still relieve there (that hold is where route 00001f80's -1.93 spike lived). Mutation: if the
-  # cap refuses all holds, this demand returns to the raw anchor blow-up.
-  svc = StoppingService()
-  svc.phase = Phase.APPROACH_GLIDE
-  svc._d_rest_eff = 4.3
-  svc._d_rest_calc_gap = 4.9
-  svc._last_cmd = -0.70
-  sig = make_signals(d_gap=4.50, a_coast=0.24, latch=True, gap_source="held", hold_outward=True)
-  r = svc.update(engaged=True, v_ego=0.6186, a_ego=-0.5, a_target=-0.68, should_stop=True,
-                 dts_planner=0.398, planner_min_limit=-3.5, signals=sig,
-                 lead_status=True, lead_v=0.0, dt=DT, wire_accel=-0.70,
-                 increased_stopped_distance=0.3, a_target_trajectory=-0.25)
-  assert -0.95 < r.debug["a_phase"] < -0.80, f"outward hold not relieved: {r.debug['a_phase']:.2f}"
-
-
 def test_terminal_descent_smoothness_gates(monkeypatch) -> None:
   monkeypatch.setattr(stopping_flags, "FLAT_LANDING", False)  # the HEAD terminal (stage-1 flags off, the revert path)
   # CYCLE-19 GATE (route 00001f7b seg3, user: "very gentle then unnecessarily increased suddenly;

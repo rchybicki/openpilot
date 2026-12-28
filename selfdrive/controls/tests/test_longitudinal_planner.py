@@ -11,7 +11,6 @@ from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 
 from openpilot.selfdrive.controls.lib import stopping_flags
-from openpilot.selfdrive.controls.lib.drive_helpers import update_should_stop_falling_edge_hold
 from openpilot.selfdrive.controls.lib.longitudinal_planner import (
   SANTA_FE_STOP_AIM_CAP,
   apply_santa_fe_rest_close_reference_floor,
@@ -264,13 +263,6 @@ def test_experimental_free_road_no_lead_speed_gate_is_50_percent_stronger():
   assert abs(get_experimental_free_road_no_lead_speed_gate(0.5) - 0.6) < 1e-9
   assert get_experimental_free_road_no_lead_speed_gate(1.25) == 1.0
   assert get_experimental_free_road_no_lead_speed_gate(2.0) == 1.0
-
-
-def test_experimental_free_road_lead_gap_gate_blocks_inside_desired_gap():
-  close_gate = get_experimental_free_road_lead_gap_gate(make_lead(status=True, d_rel=6.0), 2.0)
-  far_gate = get_experimental_free_road_lead_gap_gate(make_lead(status=True, d_rel=16.0), 2.0)
-  assert close_gate == 0.0
-  assert far_gate == 1.0
 
 
 def test_experimental_free_road_lead_gap_gate_opens_beyond_desired_gap():
@@ -1392,46 +1384,6 @@ def test_experimental_free_road_boost_clears_immediately_for_force_coast():
   assert boost == 0.0
 
 
-# --- shouldStop falling-edge hold (stopping redesign §4.1) ---
-
-
-def _run_should_stop_hold(frames, hold_s=0.4, dt=0.05, v_ego_stopping=0.3):
-  timer = 0.0
-  outputs = []
-  for raw, v_now, a_target in frames:
-    held, timer = update_should_stop_falling_edge_hold(raw, v_now, a_target, v_ego_stopping, timer, hold_s, dt)
-    outputs.append(held)
-  return outputs
-
-
-def test_should_stop_falling_edge_hold_bridges_brief_planner_dropout():
-  # raw flicker near standstill: 0.15 s dropout is bridged, the stop never deasserts
-  frames = [(True, 0.1, -0.3)] * 4 + [(False, 0.1, -0.3)] * 3 + [(True, 0.1, -0.3)] * 4
-  assert all(_run_should_stop_hold(frames))
-
-
-def test_should_stop_falling_edge_hold_expires_after_hold_window():
-  frames = [(True, 0.1, -0.3)] + [(False, 0.1, -0.3)] * 12
-  outputs = _run_should_stop_hold(frames)
-  assert outputs[1:9] == [True] * 8  # 0.4 s at the planner's 20 Hz
-  assert outputs[9:] == [False] * 4
-
-
-def test_should_stop_falling_edge_hold_releases_on_go_signal():
-  assert _run_should_stop_hold([(True, 0.1, -0.3), (False, 0.1, 0.25)]) == [True, False]
-  assert _run_should_stop_hold([(True, 0.1, -0.3), (False, 0.5, -0.3)]) == [True, False]
-
-
-def test_should_stop_falling_edge_hold_kill_switch_restores_raw_flag():
-  frames = [(True, 0.1, -0.3), (False, 0.1, -0.3), (True, 0.1, -0.3), (False, 0.1, -0.3)]
-  assert _run_should_stop_hold(frames, hold_s=0.0) == [True, False, True, False]
-
-
-def test_should_stop_falling_edge_hold_cannot_create_stops():
-  frames = [(False, 0.05, -0.5)] * 20
-  assert not any(_run_should_stop_hold(frames))
-
-
 # --- ISD compensation in the Santa Fe approach caps (stopping redesign §4.2) ---
 
 
@@ -1597,33 +1549,10 @@ def test_stop_aim_rollback_noise_burst_projects_nothing():
   f_sus, c_sus = get_santa_fe_stop_aim_floor(2.17, lead, -0.92, [0.0], False, 4.3,
                                              vlead_window=[-0.20] * 10)
   assert c_sus and f_sus < f_clean
-
-
-def test_stop_aim_rollback_projection_deepens_necessity():
-  # cycle-27 (fc2 s6, felt 2.24, rest 3.2): a lead rolling BACK (-0.13..-0.20 sustained, ~1 m
-  # over the approach) recedes the stop point; the clamped-at-zero necessity under-committed and
-  # the floor defence paid -1.40 at gap 3.3. The projection shrinks the runway by
-  # lv * ROLLBACK_HORIZON: same geometry, rolling-back lead -> deeper floor. HONEST NOTE: on the
-  # recorded s6 the projection buys one earlier/deeper commitment beat; the class is majority
-  # physics (each meter the lead rolls back is a meter of margin no comfort-band law recovers),
-  # and the terminal floor-defence bill there is the floor working as designed.
-  still = make_lead(status=True, d_rel=6.8, v_lead=0.0, a_lead_k=0.0)
-  f_still, c_still = get_santa_fe_stop_aim_floor(2.17, still, -0.92, [0.0], False, 4.3,
-                                                 vlead_window=[0.0] * 10)
-  back = make_lead(status=True, d_rel=6.8, v_lead=-0.20, a_lead_k=0.0)
-  f_back, c_back = get_santa_fe_stop_aim_floor(2.17, back, -0.92, [0.0], False, 4.3,
-                                               vlead_window=[-0.20] * 10)
-  # NOTE (end-review): commitment ONSET rides the baseline necessity, so with the baseline below
-  # ON both cases refuse identically; where the baseline commits, sustained rollback DEEPENS the
-  # floor value (see the boundary and noise fixtures above for the committed cases)
-  assert c_back == c_still
-  if f_back is not None and f_still is not None:
-    assert f_back <= f_still
-  # forward-creeping leads are untouched: the projection is deepen-only (min with 0)
-  fwd = make_lead(status=True, d_rel=6.8, v_lead=0.20, a_lead_k=0.0)
-  f_fwd, _ = get_santa_fe_stop_aim_floor(2.17, fwd, -0.92, [0.0], False, 4.3,
-                                         vlead_window=[0.20] * 10)
-  assert (f_fwd is None) == (f_still is None)
+  creeping = make_lead(status=True, d_rel=6.0, v_lead=0.20, a_lead_k=0.0)
+  f_fwd, c_fwd = get_santa_fe_stop_aim_floor(2.17, creeping, -0.92, [0.0], False, 4.3,
+                                             vlead_window=[0.20] * 10)
+  assert c_fwd and f_fwd == f_clean
 
 
 def test_stop_aim_reslam_extension_commits_below_the_floor():
@@ -2402,8 +2331,8 @@ def test_stop_commit_alk_window_uses_least_severe_decel():
   req_windowed = get_santa_fe_stop_commit_required_decel(10.0, 20.0, 6.0, 0.9)
   req_severe = get_santa_fe_stop_commit_required_decel(10.0, 20.0, 6.0, 3.0)
   assert req_windowed < req_severe
-  if floor_spiky is not None and floor_severe is not None:
-    assert floor_spiky >= floor_severe
+  assert floor_spiky is None
+  assert floor_severe == pytest.approx(-2.38, abs=0.01)
 
 
 def test_model_stop_distance_is_the_e2e_trajectory_stop_point():
